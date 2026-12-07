@@ -1,6 +1,7 @@
 import os
 import asyncio
 import tempfile
+import json
 from telegram import Update, InputMediaPhoto, InputMediaVideo
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
 import instaloader
@@ -9,13 +10,13 @@ import instaloader
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
 IG_USERNAME = os.environ.get("IG_USERNAME")
 IG_PASSWORD = os.environ.get("IG_PASSWORD")
+# متغیر جدید برای کوکی‌ها (به صورت JSON)
+IG_COOKIES_JSON = os.environ.get("IG_COOKIES")
 
-# مسیر ذخیره سشن اینستاگرام (روی ولوم Railway در مسیر /data ذخیره میشه)
 DATA_DIR = "/data"
 os.makedirs(DATA_DIR, exist_ok=True)
 SESSION_FILE = os.path.join(DATA_DIR, "ig_session")
 
-# راه‌اندازی Instaloader
 L = instaloader.Instaloader(
     download_video_thumbnails=False,
     download_geotags=False,
@@ -26,43 +27,52 @@ L = instaloader.Instaloader(
 )
 
 async def init_instaloader():
-    """این تابع موقع روشن شدن ربات اجرا میشه تا سشن اینستاگرام رو لود کنه یا لاگین کنه"""
-    if not IG_USERNAME or not IG_PASSWORD:
-        print("⚠️ هشدار: یوزرنیم و پسورد اینستاگرام تنظیم نشده است.")
+    if not IG_USERNAME:
+        print("⚠️ هشدار: یوزرنیم اینستاگرام تنظیم نشده است.")
         return
 
     def _login():
+        # ۱. اولویت با کوکی‌ها (مطمئن‌ترین روش)
+        if IG_COOKIES_JSON:
+            try:
+                cookies = json.loads(IG_COOKIES_JSON)
+                L.load_session(IG_USERNAME, cookies)
+                print("✅ سشن اینستاگرام با کوکی‌ها با موفقیت لود شد.")
+                return True
+            except Exception as e:
+                print(f"❌ خطا در لود کوکی‌ها: {e}")
+        
+        # ۲. اگر کوکی نبود، تلاش برای لود سشن قبلی
         try:
-            # ۱. تلاش برای لود سشن قبلی
             L.load_session_from_file(IG_USERNAME, SESSION_FILE)
             print("✅ سشن قبلی اینستاگرام با موفقیت لود شد.")
             return True
         except FileNotFoundError:
-            print("ℹ️ سشن قبلی پیدا نشد. در حال لاگین جدید...")
+            print("ℹ️ سشن قبلی پیدا نشد.")
         except Exception as e:
             print(f"⚠️ خطا در لود سشن: {e}")
 
-        # ۲. اگر سشن نبود، لاگین کن و ذخیره کن
-        try:
-            L.login(IG_USERNAME, IG_PASSWORD)
-            L.save_session_to_file(SESSION_FILE)
-            print("✅ لاگین موفقیت‌آمیز بود و سشن جدید ذخیره شد.")
-            return True
-        except instaloader.exceptions.BadCredentialsException:
-            print("❌ نام کاربری یا رمز عبور اینستاگرام اشتباه است.")
-        except instaloader.exceptions.ConnectionException as e:
-            print(f"❌ خطا در اتصال به اینستاگرام: {e}")
-        except Exception as e:
-            print(f"❌ خطای غیرمنتظره در لاگین: {e}")
+        # ۳. اگر هیچ کدام نبود، تلاش برای لاگین با پسورد
+        if IG_PASSWORD:
+            try:
+                L.login(IG_USERNAME, IG_PASSWORD)
+                L.save_session_to_file(SESSION_FILE)
+                print("✅ لاگین با پسورد موفقیت‌آمیز بود و سشن ذخیره شد.")
+                return True
+            except instaloader.exceptions.BadCredentialsException:
+                print("❌ نام کاربری یا رمز عبور اینستاگرام اشتباه است.")
+            except instaloader.exceptions.ConnectionException as e:
+                print(f"❌ خطا در اتصال به اینستاگرام: {e}")
+            except Exception as e:
+                print(f"❌ خطای غیرمنتظره در لاگین: {e}")
         return False
 
-    # اجرای لاگین در یک ترد جداگانه تا ربات هنگ نکنه
     await asyncio.to_thread(_login)
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "👋 سلام!\n"
-        "اسم کاربری (Username) یک اکانت اینستاگرام رو برام بفرست (مثلاً `nasa` بدون @).\n"
+        "اسم کاربری (Username) یک اکانت اینستاگرام رو برام بفرست (مثلاً `nasa`).\n"
         "من تمام هایلایت‌های (Highlights) اون رو برات دانلود و ارسال می‌کنم."
     )
 
@@ -93,7 +103,6 @@ async def download_highlights(update: Update, context: ContextTypes.DEFAULT_TYPE
         
         return highlights, None
 
-    # دریافت لیست هایلایت‌ها در ترد جداگانه
     highlights, error_msg = await asyncio.to_thread(_fetch_highlights)
 
     if error_msg:
@@ -106,7 +115,6 @@ async def download_highlights(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     await status_msg.edit_text(f"✅ تعداد **{len(highlights)}** مدیا پیدا شد. در حال دانلود...")
 
-    # استفاده از پوشه موقت برای دانلود
     with tempfile.TemporaryDirectory() as tmpdir:
         media_paths = []
 
@@ -118,14 +126,12 @@ async def download_highlights(update: Update, context: ContextTypes.DEFAULT_TYPE
                 except Exception as e:
                     print(f"خطا در دانلود یک آیتم: {e}")
             
-            # جمع‌آوری فایل‌های دانلود شده
             for root, _, files in os.walk(tmpdir):
                 for f in files:
                     if f.lower().endswith(('.jpg', '.jpeg', '.mp4')):
                         paths.append(os.path.join(root, f))
             return paths
 
-        # دانلود در ترد جداگانه
         media_paths = await asyncio.to_thread(_download_items)
 
         if not media_paths:
@@ -134,7 +140,6 @@ async def download_highlights(update: Update, context: ContextTypes.DEFAULT_TYPE
 
         await status_msg.edit_text(f"📤 در حال ارسال {len(media_paths)} فایل به تلگرام...")
 
-        # تلگرام اجازه نمیده بیشتر از ۱۰ فایل رو یکجا بفرستیم، پس ۱۰ تا ۱۰ تا میفرستیم
         chunk_size = 10
         for i in range(0, len(media_paths), chunk_size):
             chunk = media_paths[i:i + chunk_size]
@@ -151,7 +156,7 @@ async def download_highlights(update: Update, context: ContextTypes.DEFAULT_TYPE
 
             try:
                 await update.message.reply_media_group(media=media_group)
-                await asyncio.sleep(3) # وقفه برای جلوگیری از بلاک شدن تلگرام
+                await asyncio.sleep(3)
             except Exception as e:
                 await update.message.reply_text(f"⚠️ خطا در ارسال بخشی از رسانه‌ها: `{e}`")
             finally:
@@ -163,24 +168,24 @@ async def download_highlights(update: Update, context: ContextTypes.DEFAULT_TYPE
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("فقط کافیه اسم کاربری اینستاگرام رو برام بفرستی. مثلاً: `nasa`")
 
-# --- تابع اصلی (اصلاح‌شده برای جلوگیری از تداخل) ---
 async def main():
-    # ۱. اول لاگین اینستاگرام را اجرا می‌کنیم
+    # ۱. لاگین اینستاگرام (ترجیحاً با کوکی)
     await init_instaloader()
 
-    # ۲. ربات تلگرام را می‌سازیم
+    # ۲. ساخت ربات
     app = Application.builder().token(BOT_TOKEN).build()
-    
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, download_highlights))
 
     print("✅ ربات روشن شد و آماده است...")
     
-    # ۳. روش استاندارد و بدون تداخل برای اجرای ربات
+    # ۳. روش صحیح استارت ربات بدون خطای AttributeError
     await app.initialize()
     await app.updater.start_polling()
-    await app.wait_closed()
+    
+    # به جای wait_closed از یک Event بی‌نهایت استفاده می‌کنیم تا برنامه بسته نشود
+    await asyncio.Event().wait()
 
 if __name__ == "__main__":
     asyncio.run(main())
