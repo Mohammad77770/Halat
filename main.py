@@ -28,7 +28,7 @@ L = instaloader.Instaloader(
 async def init_instaloader():
     """این تابع موقع روشن شدن ربات اجرا میشه تا سشن اینستاگرام رو لود کنه یا لاگین کنه"""
     if not IG_USERNAME or not IG_PASSWORD:
-        print("⚠️ هشدار: یوزرنیم و پسورد اینستاگرام تنظیم نشده است. احتمال خطای لاگین وجود دارد.")
+        print("⚠️ هشدار: یوزرنیم و پسورد اینستاگرام تنظیم نشده است.")
         return
 
     def _login():
@@ -51,7 +51,7 @@ async def init_instaloader():
         except instaloader.exceptions.BadCredentialsException:
             print("❌ نام کاربری یا رمز عبور اینستاگرام اشتباه است.")
         except instaloader.exceptions.ConnectionException as e:
-            print(f"❌ خطا در اتصال به اینستاگرام (احتمالاً IP بلاک شده): {e}")
+            print(f"❌ خطا در اتصال به اینستاگرام: {e}")
         except Exception as e:
             print(f"❌ خطای غیرمنتظره در لاگین: {e}")
         return False
@@ -164,11 +164,11 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("فقط کافیه اسم کاربری اینستاگرام رو برام بفرستی. مثلاً: `nasa`")
 
 # --- تابع اصلی (اصلاح‌شده برای جلوگیری از تداخل) ---
-def main():
-    # ۱. اول لاگین اینستاگرام را به صورت جداگانه اجرا می‌کنیم
-    asyncio.run(init_instaloader())
+async def main():
+    # ۱. اول لاگین اینستاگرام را اجرا می‌کنیم
+    await init_instaloader()
 
-    # ۲. حالا ربات را می‌سازیم (دیگر داخل asyncio.run نیست)
+    # ۲. ربات تلگرام را می‌سازیم
     app = Application.builder().token(BOT_TOKEN).build()
     
     app.add_handler(CommandHandler("start", start))
@@ -177,8 +177,10 @@ def main():
 
     print("✅ ربات روشن شد و آماده است...")
     
-    # ۳. اجرای ربات بدون هیچ تداخلی
-    app.run_polling() 
+    # ۳. روش استاندارد و بدون تداخل برای اجرای ربات
+    await app.initialize()
+    await app.updater.start_polling()
+    await app.wait_closed()
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())
