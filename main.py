@@ -10,7 +10,7 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN")
 IG_USERNAME = os.environ.get("IG_USERNAME")
 IG_PASSWORD = os.environ.get("IG_PASSWORD")
 
-# مسیر ذخیره سشن (روی ولوم Railway در مسیر /data ذخیره میشه)
+# مسیر ذخیره سشن اینستاگرام (روی ولوم Railway در مسیر /data ذخیره میشه)
 DATA_DIR = "/data"
 os.makedirs(DATA_DIR, exist_ok=True)
 SESSION_FILE = os.path.join(DATA_DIR, "ig_session")
@@ -26,7 +26,7 @@ L = instaloader.Instaloader(
 )
 
 async def init_instaloader():
-    """این تابع موقع روشن شدن ربات اجرا میشه تا سشن رو لود کنه یا لاگین کنه"""
+    """این تابع موقع روشن شدن ربات اجرا میشه تا سشن اینستاگرام رو لود کنه یا لاگین کنه"""
     if not IG_USERNAME or not IG_PASSWORD:
         print("⚠️ هشدار: یوزرنیم و پسورد اینستاگرام تنظیم نشده است. احتمال خطای لاگین وجود دارد.")
         return
@@ -73,7 +73,7 @@ async def download_highlights(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     status_msg = await update.message.reply_text(f"🔍 در حال جستجوی هایلایت‌های `{username}`...")
 
-    def _fetch_and_download():
+    def _fetch_highlights():
         try:
             profile = instaloader.Profile.from_username(L.context, username)
         except instaloader.exceptions.ProfileNotExistsException:
@@ -93,8 +93,8 @@ async def download_highlights(update: Update, context: ContextTypes.DEFAULT_TYPE
         
         return highlights, None
 
-    # دریافت لیست هایلایت‌ها
-    highlights, error_msg = await asyncio.to_thread(_fetch_and_download)
+    # دریافت لیست هایلایت‌ها در ترد جداگانه
+    highlights, error_msg = await asyncio.to_thread(_fetch_highlights)
 
     if error_msg:
         await status_msg.edit_text(error_msg)
@@ -114,7 +114,6 @@ async def download_highlights(update: Update, context: ContextTypes.DEFAULT_TYPE
             paths = []
             for item in highlights:
                 try:
-                    # دانلود آیتم به پوشه موقت
                     L.download_post(item, target=tmpdir)
                 except Exception as e:
                     print(f"خطا در دانلود یک آیتم: {e}")
@@ -164,17 +163,22 @@ async def download_highlights(update: Update, context: ContextTypes.DEFAULT_TYPE
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("فقط کافیه اسم کاربری اینستاگرام رو برام بفرستی. مثلاً: `nasa`")
 
-async def main():
-    # لود کردن سشن اینستاگرام
-    await init_instaloader()
-    
+# --- تابع اصلی (اصلاح‌شده برای جلوگیری از تداخل) ---
+def main():
+    # ۱. اول لاگین اینستاگرام را به صورت جداگانه اجرا می‌کنیم
+    asyncio.run(init_instaloader())
+
+    # ۲. حالا ربات را می‌سازیم (دیگر داخل asyncio.run نیست)
     app = Application.builder().token(BOT_TOKEN).build()
+    
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, download_highlights))
 
     print("✅ ربات روشن شد و آماده است...")
-    app.run_polling()
+    
+    # ۳. اجرای ربات بدون هیچ تداخلی
+    app.run_polling() 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()
