@@ -10,7 +10,6 @@ import instaloader
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
 IG_USERNAME = os.environ.get("IG_USERNAME")
 IG_PASSWORD = os.environ.get("IG_PASSWORD")
-# متغیر جدید برای کوکی‌ها (به صورت JSON)
 IG_COOKIES_JSON = os.environ.get("IG_COOKIES")
 
 DATA_DIR = "/data"
@@ -32,17 +31,31 @@ async def init_instaloader():
         return
 
     def _login():
-        # ۱. اولویت با کوکی‌ها (مطمئن‌ترین روش)
+        # ۱. اولویت با کوکی‌ها (هوشمندانه هر فرمتی را قبول می‌کند)
         if IG_COOKIES_JSON:
             try:
-                cookies = json.loads(IG_COOKIES_JSON)
-                L.load_session(IG_USERNAME, cookies)
-                print("✅ سشن اینستاگرام با کوکی‌ها با موفقیت لود شد.")
-                return True
+                raw_cookies = json.loads(IG_COOKIES_JSON)
+                cookies_dict = {}
+                
+                # اگر لیست بود (مثل خروجی افزونه مرورگر)
+                if isinstance(raw_cookies, list):
+                    for c in raw_cookies:
+                        if "name" in c and "value" in c:
+                            cookies_dict[c["name"]] = c["value"]
+                # اگر از قبل دیکشنری بود
+                elif isinstance(raw_cookies, dict):
+                    cookies_dict = raw_cookies
+                
+                if cookies_dict:
+                    L.load_session(IG_USERNAME, cookies_dict)
+                    print("✅ سشن اینستاگرام با کوکی‌ها با موفقیت لود شد.")
+                    return True
+                else:
+                    print("❌ فرمت کوکی‌ها قابل خواندن نبود.")
             except Exception as e:
                 print(f"❌ خطا در لود کوکی‌ها: {e}")
-        
-        # ۲. اگر کوکی نبود، تلاش برای لود سشن قبلی
+
+        # ۲. تلاش برای لود سشن قبلی از فایل
         try:
             L.load_session_from_file(IG_USERNAME, SESSION_FILE)
             print("✅ سشن قبلی اینستاگرام با موفقیت لود شد.")
@@ -52,19 +65,15 @@ async def init_instaloader():
         except Exception as e:
             print(f"⚠️ خطا در لود سشن: {e}")
 
-        # ۳. اگر هیچ کدام نبود، تلاش برای لاگین با پسورد
+        # ۳. لاگین با پسورد (اگر کوکی نبود)
         if IG_PASSWORD:
             try:
                 L.login(IG_USERNAME, IG_PASSWORD)
                 L.save_session_to_file(SESSION_FILE)
-                print("✅ لاگین با پسورد موفقیت‌آمیز بود و سشن ذخیره شد.")
+                print("✅ لاگین با پسورد موفقیت‌آمیز بود.")
                 return True
-            except instaloader.exceptions.BadCredentialsException:
-                print("❌ نام کاربری یا رمز عبور اینستاگرام اشتباه است.")
-            except instaloader.exceptions.ConnectionException as e:
-                print(f"❌ خطا در اتصال به اینستاگرام: {e}")
             except Exception as e:
-                print(f"❌ خطای غیرمنتظره در لاگین: {e}")
+                print(f"❌ خطای لاگین با پسورد (احتمالا feedback_required): {e}")
         return False
 
     await asyncio.to_thread(_login)
@@ -156,7 +165,7 @@ async def download_highlights(update: Update, context: ContextTypes.DEFAULT_TYPE
 
             try:
                 await update.message.reply_media_group(media=media_group)
-                await asyncio.sleep(3)
+                await asyncio.sleep(3) 
             except Exception as e:
                 await update.message.reply_text(f"⚠️ خطا در ارسال بخشی از رسانه‌ها: `{e}`")
             finally:
@@ -169,10 +178,8 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("فقط کافیه اسم کاربری اینستاگرام رو برام بفرستی. مثلاً: `nasa`")
 
 async def main():
-    # ۱. لاگین اینستاگرام (ترجیحاً با کوکی)
     await init_instaloader()
 
-    # ۲. ساخت ربات
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
@@ -180,11 +187,10 @@ async def main():
 
     print("✅ ربات روشن شد و آماده است...")
     
-    # ۳. روش صحیح استارت ربات بدون خطای AttributeError
     await app.initialize()
-    await app.updater.start_polling()
+    # drop_pending_updates=True برای حل مشکل Conflict تلگرام
+    await app.updater.start_polling(drop_pending_updates=True)
     
-    # به جای wait_closed از یک Event بی‌نهایت استفاده می‌کنیم تا برنامه بسته نشود
     await asyncio.Event().wait()
 
 if __name__ == "__main__":
