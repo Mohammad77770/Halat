@@ -1,55 +1,52 @@
 # -*- coding: utf-8 -*-
-"""ربات دانلود هایلایت‌های اینستاگرام (با instagrapi)
+"""ربات دانلود هایلایت‌های اینستاگرام (نسخه کامل، ضد بلاک و با پس‌زمینه)"""
 
-یوزرنیم یا لینک پیج رو بفرست ← لیست هایلایت‌ها با دکمه ← انتخاب ← دریافت عکس/ویدیوها.
-این نسخه از instagrapi استفاده می‌کند که برای ورود با sessionid و دور زدن محدودیت IPهای سرور مناسب‌تر است.
-"""
 import os, re, json, time, random, asyncio
 import httpx
 from instagrapi import Client
 from instagrapi.exceptions import (
     ClientError, UserNotFound, PrivateError, LoginRequired, ChallengeRequired,
-    ClientThrottledError, MediaNotFound)
+    ClientThrottledError, PleaseWaitFewMinutes
+)
 from telegram import (Update, InlineKeyboardButton as Btn, InlineKeyboardMarkup,
                       InputMediaPhoto, InputMediaVideo)
-from telegram.error import TelegramError
+from telegram.error import TelegramError, RetryAfter
 from telegram.ext import (ApplicationBuilder, CommandHandler, MessageHandler,
                           CallbackQueryHandler, ContextTypes, filters)
 
-
-# ---------- تنظیمات (از متغیرهای محیطی) ----------
+# ---------- تنظیمات ----------
 def _ids(name):
     return {int(x) for x in re.findall(r"\d+", os.environ.get(name, ""))}
-
 
 TOKEN = os.environ["BOT_TOKEN"]
 OWNERS = _ids("OWNER_IDS")
 ALLOWED = _ids("ALLOWED_IDS")
 DATA = os.environ.get("DATA_DIR", "/data" if os.path.isdir("/data") else "./data")
+
 HOURLY_LIMIT = int(os.environ.get("HOURLY_LIMIT", "10"))
-MAX_ITEMS = int(os.environ.get("MAX_ITEMS", "80"))
+MAX_ITEMS = int(os.environ.get("MAX_ITEMS", "5000")) 
+IG_THROTTLE_SLEEP = 1800 # ۳۰ دقیقه صبر اگر اینستاگرام بلاک کند
+TG_BATCH_DELAY = (10, 20) # فاصله بین ارسال آلبوم‌های ۱۰ تایی به تلگرام
+
 MAX_FILE = 49 * 1024 * 1024
 CACHE_TTL = 600
-SESSION_FILE = os.path.join(DATA, "ig_session.json") # instagrapi از json استفاده می‌کند
+SESSION_FILE = os.path.join(DATA, "ig_session.json")
 META_FILE = os.path.join(DATA, "ig_meta.json")
 os.makedirs(DATA, exist_ok=True)
 
 RESERVED = {"p", "reel", "reels", "stories", "explore", "tv", "accounts", "direct", "about", "s"}
 
-
 class State:
-    client = None          # نمونه‌ی لاگین‌شده‌ی Client
-    user = ""              # یوزرنیم اکانت اینستاگرام ربات
+    client = None          
+    user = ""              
     last_error = ""
-    cache = {}             # username -> (زمان، [Highlight])
-    uses = {}              # user_id -> [زمان دانلودها]
-    alerts = {}            # کلید -> زمان آخرین هشدار
-    lock = None            # فقط یک درخواست هم‌زمان به اینستاگرام
-    total = 0
-
+    cache = {}             
+    uses = {}              
+    alerts = {}            
+    lock = None            
+    active_jobs = {}       # جلوگیری از دانلود همزمان
 
 S = State()
-
 
 # ---------- ابزارها ----------
 def parse_username(text):
@@ -61,18 +58,14 @@ def parse_username(text):
     m = re.fullmatch(r"@?([A-Za-z0-9._]{1,30})", t)
     return m.group(1).lower() if m else None
 
-
 def is_highlight_link(text):
     return "instagram.com/stories/highlights" in (text or "")
-
 
 def allowed(uid):
     return uid in OWNERS or not ALLOWED or uid in ALLOWED
 
-
 def rate_ok(uid):
-    if uid in OWNERS:
-        return True, 0
+    if uid in OWNERS: return True, 0
     now = time.time()
     lst = [t for t in S.uses.get(uid, []) if now - t < 3600]
     S.uses[uid] = lst
@@ -80,102 +73,64 @@ def rate_ok(uid):
         return False, int((3600 - (now - lst[0])) // 60) + 1
     return True, 0
 
-
 async def notify_owners(bot, text, key, cooldown=3600):
     now = time.time()
-    if now - S.alerts.get(key, 0) < cooldown:
-        return
+    if now - S.alerts.get(key, 0) < cooldown: return
     S.alerts[key] = now
     for o in OWNERS:
-        try:
-            await bot.send_message(o, "⚠️ " + text)
-        except TelegramError as e:
-            print("notify error", o, e)
-
+        try: await bot.send_message(o, "⚠️ " + text)
+        except TelegramError: pass
 
 def explain(e):
     s = str(e).lower()
-    if isinstance(e, UserNotFound):
-        return "❌ پیجی با این یوزرنیم پیدا نشد.", False
-    if isinstance(e, PrivateError):
-        return "🔒 این پیج خصوصیه و اکانت ربات دنبالش نمی‌کنه.", False
-    if isinstance(e, (LoginRequired, ChallengeRequired)) or "login_required" in s or "challenge" in s:
-        return "⚠️ ورود ربات به اینستاگرام منقضی شده یا نیاز به تأیید هویت دارد؛ مالک باید دوباره سشن بده.", True
-    if isinstance(e, TooManyRequests) or "429" in s or "too many" in s:
-        return "⏳ اینستاگرام موقتاً درخواست‌ها رو محدود کرده؛ چند دقیقه بعد دوباره امتحان کن.", False
-    return "❌ دریافت از اینستاگرام ناموفق بود؛ کمی بعد دوباره امتحان کن.", False
+    if isinstance(e, UserNotFound): return "❌ پیجی با این یوزرنیم پیدا نشد.", False
+    if isinstance(e, PrivateError): return "🔒 این پیج خصوصیه.", False
+    if isinstance(e, (LoginRequired, ChallengeRequired)): return "⚠️ ورود ربات منقضی شده؛ /setsession بزنید.", True
+    if isinstance(e, (ClientThrottledError, PleaseWaitFewMinutes)) or "429" in s:
+        return f"⏳ اینستاگرام محدودیت گذاشت. ربات {IG_THROTTLE_SLEEP//60} دقیقه صبر می‌کند.", False
+    return "❌ خطا در دریافت از اینستاگرام.", False
 
+# ---------- محافظت از اینستاگرام ----------
+async def safe_ig_call(func, *args, **kwargs):
+    try:
+        return await asyncio.to_thread(func, *args, **kwargs)
+    except (ClientThrottledError, PleaseWaitFewMinutes):
+        print(f"⚠️ Instagram Throttle! Sleeping {IG_THROTTLE_SLEEP}s...")
+        await asyncio.sleep(IG_THROTTLE_SLEEP)
+        return await asyncio.to_thread(func, *args, **kwargs)
 
-# ---------- اینستاگرام (با instagrapi) ----------
+# ---------- اینستاگرام ----------
 def ig_login(sessionid):
-    """با کوکی sessionid وارد می‌شه و سشن رو روی دیسک نگه می‌داره."""
     cl = Client()
+    cl.delay_range = [5, 15]
     try:
         cl.login_by_sessionid(sessionid.strip())
     except Exception as e:
-        # اگر کتابخانه نتوانست با sessionid وارد شود
-        raise ValueError(f"ورود با sessionid ناموفق بود: {e}")
-    
+        raise ValueError(f"ورود ناموفق: {e}")
     user = cl.username
-    cl.dump_settings(SESSION_FILE) # ذخیره سشن برای دفعات بعد
+    cl.dump_settings(SESSION_FILE)
     json.dump({"user": user}, open(META_FILE, "w"))
     S.client, S.user, S.last_error = cl, user, ""
     return user
 
-
 def ig_restore():
-    """موقع روشن شدن: اول متغیر IG_SESSIONID، بعد سشن ذخیره‌شده روی دیسک"""
     sid = os.environ.get("IG_SESSIONID", "").strip()
     if sid:
-        try:
-            return ig_login(sid)
-        except Exception as e:
-            S.last_error = f"IG_SESSIONID: {e}"
-    
+        try: return ig_login(sid)
+        except Exception as e: S.last_error = f"IG_SESSIONID: {e}"
     try:
         user = json.load(open(META_FILE))["user"]
         cl = Client()
-        cl.load_settings(SESSION_FILE) # لود سشن ذخیره شده
-        # تست اینکه سشن هنوز معتبر است یا نه
+        cl.delay_range = [5, 15]
+        cl.load_settings(SESSION_FILE)
         cl.get_timeline_feed() 
         S.client, S.user = cl, user
         return user
     except Exception as e:
-        if not S.last_error:
-            S.last_error = f"سشنی ذخیره نشده یا منقضی شده ({type(e).__name__})"
+        if not S.last_error: S.last_error = f"سشن نامعتبر است"
     return None
 
-
-def get_highlights(username):
-    """گرفتن لیست هایلایت‌های یک یوزرنیم"""
-    user_id = S.client.user_id_from_username(username)
-    return S.client.user_highlights(user_id)
-
-
-def get_highlight_medias(highlight_pk):
-    """گرفتن مدیاهای داخل یک هایلایت (عکس/ویدیو)"""
-    # در instagrapi معمولاً هایلایت‌ها شامل لیست مدیا هستند
-    # متد highlight_info ممکن است مدیاها را برگرداند
-    hl_info = S.client.highlight_info(highlight_pk)
-    medias = []
-    # hl_info.items یا hl_info.media ممکن است لیست مدیا باشد
-    # بسته به نسخه، باید بررسی کنیم
-    # برای اطمینان از highlight_medias استفاده می‌کنیم اگر موجود باشد
-    # اما در مستندات highlight_info فقط اطلاعات کلی را می‌دهد
-    # روش مطمئن: استفاده از highlight_medias اگر وجود دارد
-    if hasattr(S.client, 'highlight_medias'):
-        medias = S.client.highlight_medias(highlight_pk)
-    else:
-        # اگر متد مستقیم نبود، شاید از طریق highlight_info و سپس media
-        # برای سادگی، فرض می‌کنیم highlight_info لیست مدیا دارد
-        # (در نسخه‌های جدید اینطور است)
-        if hasattr(hl_info, 'items'):
-            medias = hl_info.items
-        elif hasattr(hl_info, 'media'):
-            medias = hl_info.media
-    return medias
-
-
+# ---------- دانلود و ارسال ----------
 async def fetch_bytes(client, url):
     try:
         async with client.stream("GET", url) as r:
@@ -183,220 +138,204 @@ async def fetch_bytes(client, url):
             buf = bytearray()
             async for chunk in r.aiter_bytes():
                 buf += chunk
-                if len(buf) > MAX_FILE:
-                    return None
+                if len(buf) > MAX_FILE: return None
             return bytes(buf)
-    except Exception as e:
-        print("download error", type(e).__name__)
+    except Exception:
         return None
 
-
-# ---------- ارسال ----------
-async def send_items(bot, chat_id, items, caption):
-    sent = failed = 0
+async def send_media_group_safe(bot, chat_id, batch, caption):
+    media, datas = [], []
     async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
-        for i in range(0, len(items), 10):
-            batch = items[i:i + 10]
-            datas = await asyncio.gather(*(fetch_bytes(client, x['url']) for x in batch))
-            media = []
-            for x, data in zip(batch, datas):
-                if not data:
-                    failed += 1
-                    continue
-                cap = caption if (i == 0 and not media) else None
-                media.append(InputMediaVideo(data, caption=cap, supports_streaming=True) if x['video']
-                             else InputMediaPhoto(data, caption=cap))
-            if not media:
-                continue
-            try:
-                await bot.send_media_group(chat_id, media, write_timeout=180, read_timeout=60)
-                sent += len(media)
-            except TelegramError as e:
-                print("send group error", e)
-                failed += len(media)
-            await asyncio.sleep(1)
-    return sent, failed
+        datas = await asyncio.gather(*(fetch_bytes(client, x['url']) for x in batch))
+        
+    for x, data in zip(batch, datas):
+        if not data: continue
+        cap = caption if not media else None
+        if x['video']: media.append(InputMediaVideo(data, caption=cap, supports_streaming=True))
+        else: media.append(InputMediaPhoto(data, caption=cap))
+            
+    if not media: return 0
+    
+    try:
+        await bot.send_media_group(chat_id, media, write_timeout=180, read_timeout=60)
+        return len(media)
+    except RetryAfter as e:
+        print(f"Telegram FloodWait: waiting {e.retry_after} seconds")
+        await asyncio.sleep(e.retry_after + 2)
+        return await send_media_group_safe(bot, chat_id, batch, caption)
+    except TelegramError as e:
+        print(f"Send error: {e}")
+        return 0
 
+# ---------- کارگر پس‌زمینه ----------
+async def download_worker(bot, chat_id, name, highlights):
+    status_msg = await bot.send_message(
+        chat_id, 
+        f"🚀 **شروع دانلود تمام هایلایت‌ها**\nتعداد کل: {len(highlights)} هایلایت\n(به دلیل حجم بالا، این کار ممکن است ساعت‌ها طول بکشد. لطفاً صبور باشید.)",
+        parse_mode="Markdown"
+    )
+    
+    total_sent, total_failed = 0, 0
+    
+    try:
+        for i, hl in enumerate(highlights):
+            hl_title = hl.title or 'بدون عنوان'
+            try:
+                medias = await safe_ig_call(S.client.highlight_medias, hl.pk)
+                
+                items = []
+                for m in medias:
+                    if m.media_type == 1: items.append({"video": False, "url": str(m.thumbnail_url)})
+                    elif m.media_type == 2: items.append({"video": True, "url": str(m.video_url)})
+                
+                for j in range(0, len(items), 10):
+                    batch = items[j:j+10]
+                    sent = await send_media_group_safe(bot, chat_id, batch, f"📁 {hl_title} | @{name}")
+                    total_sent += sent
+                    total_failed += (len(batch) - sent)
+                    await asyncio.sleep(random.uniform(*TG_BATCH_DELAY))
+                
+                await status_msg.edit_text(
+                    f"⏳ **در حال دانلود...**\n"
+                    f"هایلایت {i+1} از {len(highlights)}: `{hl_title}`\n"
+                    f"ارسال‌شده تاکنون: {total_sent} مدیا"
+                )
+                await asyncio.sleep(random.uniform(15, 30))
+                
+            except Exception as e:
+                print(f"Error in highlight {hl_title}: {e}")
+                await asyncio.sleep(60) 
+                continue
+                
+        await status_msg.edit_text(f"✅ **پایان یافت!**\nکل مدیاهای ارسال‌شده: {total_sent}\nناموفق: {total_failed}")
+        
+    except asyncio.CancelledError:
+        await status_msg.edit_text("🛑 دانلود متوقف شد.")
+    finally:
+        if chat_id in S.active_jobs: del S.active_jobs[chat_id]
 
 # ---------- هندلرها ----------
-HELP = ("👋 سلام! یوزرنیم یا لینک یک پیج اینستاگرام رو بفرست تا هایلایت‌هاش رو بیارم.\n\n"
-        "مثال: natgeo یا @natgeo یا instagram.com/natgeo\n\n"
-        "• هایلایت‌ها با دکمه نشون داده می‌شن؛ یکی رو انتخاب کن یا «همه».\n"
-        "• پیج‌های خصوصی فقط وقتی کار می‌کنن که اکانت ربات دنبالشون کنه.")
-
+HELP = ("👋 سلام! یوزرنیم پیج اینستاگرام رو بفرست تا هایلایت‌هاش رو بیارم.\n\n"
+        "مثال: natgeo یا @natgeo")
 
 async def start(u: Update, c: ContextTypes.DEFAULT_TYPE):
-    if not allowed(u.effective_user.id):
-        return await u.message.reply_text("این بات برای همه باز نیست.")
+    if not allowed(u.effective_user.id): return await u.message.reply_text("دسترسی ندارید.")
     await u.message.reply_text(HELP)
-
 
 async def myid(u: Update, c: ContextTypes.DEFAULT_TYPE):
     await u.message.reply_text(f"آیدی عددی تو: {u.effective_user.id}")
 
-
 async def status(u: Update, c: ContextTypes.DEFAULT_TYPE):
-    if u.effective_user.id not in OWNERS:
-        return
+    if u.effective_user.id not in OWNERS: return
     ok = S.client is not None
     await u.message.reply_text(
         "📊 وضعیت\n"
         f"اینستاگرام: {'🟢 وارد شده (@' + S.user + ')' if ok else '🔴 وارد نشده'}\n"
-        f"درخواست موفق از شروع: {S.total}\n"
-        f"کش: {len(S.cache)} پیج\n"
-        + (f"آخرین خطا: {S.last_error}\n" if S.last_error else "")
-        + ("" if ok else "\nبرای ورود: /setsession مقدار_sessionid"))
-
+        + (f"آخرین خطا: {S.last_error}\n" if S.last_error else ""))
 
 async def setsession(u: Update, c: ContextTypes.DEFAULT_TYPE):
-    if u.effective_user.id not in OWNERS:
-        return
-    try:
-        await u.message.delete()
-    except TelegramError:
-        pass
+    if u.effective_user.id not in OWNERS: return
+    try: await u.message.delete()
+    except: pass
     sid = (c.args[0] if c.args else "").replace("sessionid=", "").strip(";")
-    if not sid:
-        return await c.bot.send_message(u.effective_chat.id, "مثال: /setsession مقدار_sessionid_اکانت_اینستاگرام")
+    if not sid: return await u.message.reply_text("مثال: /setsession sessionid_here")
     try:
         user = await asyncio.to_thread(ig_login, sid)
+        await u.message.reply_text(f"✅ وارد شد: @{user}")
     except Exception as e:
-        return await c.bot.send_message(u.effective_chat.id, f"❌ ورود نشد: {e}")
-    await c.bot.send_message(u.effective_chat.id, f"✅ وارد شد: @{user}\n(پیام حاوی کوکی از چت پاک شد)")
-
+        await u.message.reply_text(f"❌ ورود نشد: {e}")
 
 async def on_text(u: Update, c: ContextTypes.DEFAULT_TYPE):
     uid, text = u.effective_user.id, u.message.text or ""
-    if not allowed(uid):
-        return await u.message.reply_text("این بات برای همه باز نیست.")
-    if is_highlight_link(text):
-        return await u.message.reply_text("لینک مستقیم هایلایت پشتیبانی نمی‌شه؛ یوزرنیم صاحب پیج رو بفرست.")
+    if not allowed(uid): return await u.message.reply_text("دسترسی ندارید.")
+    if is_highlight_link(text): return await u.message.reply_text("لینک مستقیم پشتیبانی نمی‌شه؛ یوزرنیم بفرست.")
     name = parse_username(text)
-    if not name:
-        return await u.message.reply_text(HELP)
+    if not name: return await u.message.reply_text(HELP)
     if S.client is None:
-        await notify_owners(c.bot, "ربات به اینستاگرام وارد نیست؛ /setsession بزن.", "nologin")
-        return await u.message.reply_text("⚠️ ربات فعلاً به اینستاگرام وصل نیست؛ به مالک خبر دادم.")
+        await notify_owners(c.bot, "ربات وارد اینستاگرام نیست.", "nologin")
+        return await u.message.reply_text("⚠️ ربات وارد اینستاگرام نشده است.")
+    
     ok, mins = rate_ok(uid)
-    if not ok:
-        return await u.message.reply_text(f"⏳ سقف ساعتی پر شده؛ حدود {mins} دقیقه‌ی دیگه دوباره بفرست.")
-    msg = await u.message.reply_text(f"🔎 در حال گرفتن هایلایت‌های @{name} ...")
-    cached = S.cache.get(name)
+    if not ok: return await u.message.reply_text(f"⏳ سقف ساعتی پر شده؛ {mins} دقیقه دیگه تلاش کن.")
+    
+    msg = await u.message.reply_text(f"🔎 در حال گرفتن لیست هایلایت‌های @{name}...")
     try:
-        if cached and time.time() - cached[0] < CACHE_TTL:
-            hls = cached[1]
-        else:
-            async with S.lock:
-                hls = await asyncio.to_thread(get_highlights, name)
-            S.cache[name] = (time.time(), hls)
-            S.total += 1
+        user_id = await safe_ig_call(S.client.user_id_from_username, name)
+        hls = await safe_ig_call(S.client.user_highlights, user_id)
     except Exception as e:
-        print("highlights error", type(e).__name__, e)
-        text_, alert = explain(e)
-        S.last_error = f"{type(e).__name__}: {str(e)[:120]}"
-        if alert:
-            await notify_owners(c.bot, f"{text_}\n{S.last_error}", "igerr")
-        return await msg.edit_text(text_)
-    if not hls:
-        return await msg.edit_text(f"@{name} هایلایتی نداره.")
-    btns = [Btn(f"{i + 1}. {(h.title or 'بدون عنوان')[:22]}", callback_data=f"hl:{name}:{i}")
-            for i, h in enumerate(hls)]
+        return await msg.edit_text(explain(e)[0])
+        
+    if not hls: return await msg.edit_text(f"@{name} هایلایتی ندارد.")
+    
+    btns = [Btn(f"{i+1}. {(h.title or 'بدون عنوان')[:20]}", callback_data=f"hl:{name}:{i}") for i, h in enumerate(hls)]
     rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
-    rows.append([Btn(f"📥 همه‌ی هایلایت‌ها ({len(hls)})", callback_data=f"hl:{name}:all")])
-    await msg.edit_text(f"✨ @{name} — {len(hls)} هایلایت پیدا شد. کدوم رو بفرستم؟",
-                        reply_markup=InlineKeyboardMarkup(rows))
-
+    rows.append([Btn(f"🚀 دانلود همه ({len(hls)})", callback_data=f"hl:{name}:all")])
+    
+    S.cache[name] = (time.time(), hls)
+    await msg.edit_text(f"✨ @{name} — {len(hls)} هایلایت پیدا شد. کدام را می‌خواهید؟", reply_markup=InlineKeyboardMarkup(rows))
 
 async def on_pick(u: Update, c: ContextTypes.DEFAULT_TYPE):
     q = u.callback_query
     uid = q.from_user.id
-    if not allowed(uid):
-        return await q.answer("اجازه نداری", show_alert=True)
-    try:
-        _, name, which = q.data.split(":")
-    except ValueError:
-        return await q.answer()
-    cached = S.cache.get(name)
-    if not cached or time.time() - cached[0] > CACHE_TTL * 3 or S.client is None:
-        await q.answer("این لیست قدیمی شده؛ یوزرنیم رو دوباره بفرست.", show_alert=True)
-        return
+    try: _, name, which = q.data.split(":")
+    except: return await q.answer()
+    
     ok, mins = rate_ok(uid)
-    if not ok:
-        return await q.answer(f"سقف ساعتی پر شده؛ حدود {mins} دقیقه‌ی دیگه.", show_alert=True)
-    hls = cached[1]
-    try:
-        targets = hls if which == "all" else [hls[int(which)]]
-    except (ValueError, IndexError):
-        return await q.answer()
-    await q.answer("⏳ شروع شد")
-    S.uses.setdefault(uid, []).append(time.time())
-    chat = q.message.chat_id
-    status_msg = await c.bot.send_message(chat, f"⏳ در حال دریافت {len(targets)} هایلایت...")
-    total_sent = total_failed = 0
-    budget = MAX_ITEMS
-    for n, hl in enumerate(targets, 1):
-        if budget <= 0:
-            break
-        try:
-            async with S.lock:
-                # گرفتن مدیاهای این هایلایت
-                medias = await asyncio.to_thread(get_highlight_medias, hl.pk)
-                await asyncio.sleep(random.uniform(1, 2))
-        except Exception as e:
-            print("items error", type(e).__name__, e)
-            text_, alert = explain(e)
-            S.last_error = f"{type(e).__name__}: {str(e)[:120]}"
-            if alert:
-                await notify_owners(c.bot, f"{text_}\n{S.last_error}", "igerr")
-            await status_msg.edit_text(text_)
-            return
-        # تبدیل مدیاهای instagrapi به فرمت مورد نیاز برای دانلود
-        items = []
-        for m in medias[:budget]:
-            if m.media_type == 1: # عکس
-                items.append({"video": False, "url": str(m.thumbnail_url)}) # یا m.image_versions2.candidates[0].url
-            elif m.media_type == 2: # ویدیو
-                items.append({"video": True, "url": str(m.video_url)})
-        budget -= len(items)
-        if not items:
-            continue
-        await status_msg.edit_text(f"📤 ({n}/{len(targets)}) «{hl.title or 'بدون عنوان'}» — {len(items)} مورد...")
-        sent, failed = await send_items(c.bot, chat, items, f"{hl.title or 'بدون عنوان'}\n@{name}")
-        total_sent += sent
-        total_failed += failed
-    S.total += 1
-    note = f"✅ تموم شد: {total_sent} مورد فرستاده شد."
-    if total_failed:
-        note += f"\n⚠️ {total_failed} مورد دانلود/ارسال نشد."
-    if budget <= 0 and which == "all":
-        note += f"\n(سقف {MAX_ITEMS} مورد در هر درخواست؛ بقیه رو جدا انتخاب کن.)"
-    await status_msg.edit_text(note)
+    if not ok: return await q.answer(f"سقف ساعتی پر شده؛ {mins} دقیقه دیگه.", show_alert=True)
+    
+    if which == "all":
+        if uid in S.active_jobs:
+            return await q.answer("شما یک دانلود در حال انجام دارید. صبر کنید.", show_alert=True)
+        
+        cached = S.cache.get(name)
+        if not cached: return await q.answer("لیست منقضی شده. دوباره اسم پیج را بفرستید.", show_alert=True)
+        
+        S.uses.setdefault(uid, []).append(time.time())
+        hls = cached[1]
+        await q.answer("🚀 فرآیند پس‌زمینه آغاز شد!")
+        await q.message.delete()
+        S.active_jobs[uid] = True
+        asyncio.create_task(download_worker(c.bot, q.message.chat_id, name, hls))
+        return
 
+    cached = S.cache.get(name)
+    if not cached: return await q.answer("لیست منقضی شده.", show_alert=True)
+    
+    S.uses.setdefault(uid, []).append(time.time())
+    hl = cached[1][int(which)]
+    await q.answer("⏳ در حال دریافت...")
+    
+    try:
+        medias = await safe_ig_call(S.client.highlight_medias, hl.pk)
+        items = []
+        for m in medias:
+            if m.media_type == 1: items.append({"video": False, "url": str(m.thumbnail_url)})
+            elif m.media_type == 2: items.append({"video": True, "url": str(m.video_url)})
+            
+        await q.message.reply_text(f"در حال ارسال {len(items)} مدیا...")
+        for j in range(0, len(items), 10):
+            await send_media_group_safe(c.bot, q.message.chat_id, items[j:j+10], f"{hl.title}\n@{name}")
+            await asyncio.sleep(random.uniform(*TG_BATCH_DELAY))
+    except Exception as e:
+        await q.message.reply_text(f"خطا: {e}")
 
 async def post_init(app):
     S.lock = asyncio.Lock()
     user = await asyncio.to_thread(ig_restore)
-    print("instagram login:", user or f"NO ({S.last_error})")
+    print("login:", user or S.last_error)
     for o in OWNERS:
-        try:
-            await app.bot.send_message(
-                o, "🟢 بات روشن شد.\n" + (f"اینستاگرام: @{user}" if user else
-                                         "⚠️ اینستاگرام وارد نیست. /setsession مقدار_sessionid"))
-        except TelegramError:
-            pass
-
+        try: await app.bot.send_message(o, "🟢 بات روشن شد.\n" + (f"اینستاگرام: @{user}" if user else "⚠️ وارد نشده."))
+        except: pass
 
 def main():
     app = ApplicationBuilder().token(TOKEN).post_init(post_init).build()
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("help", start))
-    app.add_handler(CommandHandler("id", myid))
+    app.add_handler(CommandHandler(["start", "help"], start))
+    app.add_handler(CommandHandler("myid", myid))
     app.add_handler(CommandHandler("status", status))
     app.add_handler(CommandHandler("setsession", setsession))
     app.add_handler(CallbackQueryHandler(on_pick, pattern=r"^hl:"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.run_polling()
-
 
 if __name__ == "__main__":
     main()
