@@ -31,6 +31,7 @@ HOURLY_LIMIT = int(os.environ.get("HOURLY_LIMIT", "10"))
 MAX_ITEMS = int(os.environ.get("MAX_ITEMS", "80"))
 MAX_FILE = 49 * 1024 * 1024
 CACHE_TTL = 600
+BATCH_DELAY = int(os.environ.get("BATCH_DELAY", "30"))  # ثانیه فاصله بین آلبوم‌ها
 SESSION_FILE = os.path.join(DATA, "ig_session.json") # instagrapi از json استفاده می‌کند
 META_FILE = os.path.join(DATA, "ig_meta.json")
 os.makedirs(DATA, exist_ok=True)
@@ -47,6 +48,7 @@ class State:
     alerts = {}            # کلید -> زمان آخرین هشدار
     lock = None            # فقط یک درخواست هم‌زمان به اینستاگرام
     total = 0
+    sent_at = {}           # chat_id -> زمان آخرین ارسال
     last = {}              # chat_id -> آخرین پیجی که لیستش اومده
     busy = set()           # چت‌های در حال دانلود
     stop = set()           # چت‌هایی که توقف زدن
@@ -204,7 +206,7 @@ async def fetch_bytes(client, url):
 # ---------- ارسال ----------
 async def tg_send(factory):
     """ارسال با صبر در برابر محدودیت تلگرام. True یعنی موفق."""
-    for _ in range(3):
+    for _ in range(6):
         try:
             await factory()
             return True
@@ -220,6 +222,13 @@ async def tg_send(factory):
             S.last_error = f"Telegram: {e}"
             return False
     return False
+
+
+async def pause(chat_id, seconds):
+    """صبر قابل توقف."""
+    end = time.time() + seconds
+    while time.time() < end and chat_id not in S.stop:
+        await asyncio.sleep(1)
 
 
 async def send_group(bot, chat_id, group, caption):
@@ -258,7 +267,13 @@ async def send_items(bot, chat_id, items, caption):
     async def flush():
         nonlocal sent, failed, group, size
         if group:
+            gap = BATCH_DELAY * random.uniform(1, 1.5)
+            await pause(chat_id, S.sent_at.get(chat_id, 0) + gap - time.time())
+            if chat_id in S.stop:
+                group, size = [], 0
+                return
             s, f = await send_group(bot, chat_id, group, caption)
+            S.sent_at[chat_id] = time.time()
             sent += s
             failed += f
         group, size = [], 0
@@ -398,23 +413,35 @@ async def on_pick(u: Update, c: ContextTypes.DEFAULT_TYPE):
     chat = q.message.chat_id
     status_msg = await c.bot.send_message(chat, f"⏳ در حال دریافت {len(targets)} هایلایت...", reply_markup=STOP_KB)
     total_sent = total_failed = 0
-    budget = MAX_ITEMS
+    budget = 10**9 if uid in OWNERS else MAX_ITEMS  # مالک سقف نداره
     for n, hl in enumerate(targets, 1):
         if budget <= 0 or chat in S.stop:
             break
-        try:
-            async with S.lock:
-                # گرفتن مدیاهای این هایلایت
-                medias = await asyncio.to_thread(get_highlight_medias, hl.pk)
-                await asyncio.sleep(random.uniform(1, 2))
-        except Exception as e:
-            print("items error", type(e).__name__, e)
-            text_, alert = explain(e)
-            S.last_error = f"{type(e).__name__}: {str(e)[:120]}"
-            if alert:
-                await notify_owners(c.bot, f"{text_}\n{S.last_error}", "igerr")
-            await status_msg.edit_text(text_)
-            return
+        medias = None
+        for attempt in range(4):
+            try:
+                async with S.lock:
+                    medias = await asyncio.to_thread(get_highlight_medias, hl.pk)
+                    await asyncio.sleep(random.uniform(3, 8))
+                break
+            except Exception as e:
+                print("items error", type(e).__name__, e)
+                text_, alert = explain(e)
+                S.last_error = f"{type(e).__name__}: {str(e)[:120]}"
+                if alert:  # سشن مشکل داره: ادامه دادن فایده نداره
+                    await notify_owners(c.bot, f"{text_}\n{S.last_error}", "igerr")
+                    await tg_send(lambda: status_msg.edit_text(
+                        f"{text_}\nتوقف در هایلایت شماره {hls.index(hl) + 1}"))
+                    return
+                if attempt == 3 or chat in S.stop:
+                    break
+                await tg_send(lambda: status_msg.edit_text(
+                    "⏳ خطای اینستاگرام؛ ۱۰ دقیقه صبر می‌کنم و دوباره...", reply_markup=STOP_KB))
+                await pause(chat, 600)
+        if medias is None:
+            await tg_send(lambda: c.bot.send_message(
+                chat, f"⚠️ هایلایت شماره {hls.index(hl) + 1} گرفته نشد."))
+            continue
         # تبدیل مدیاهای instagrapi به فرمت مورد نیاز برای دانلود
         items = []
         for m in medias[:budget]:
@@ -425,7 +452,9 @@ async def on_pick(u: Update, c: ContextTypes.DEFAULT_TYPE):
         budget -= len(items)
         if not items:
             continue
-        await status_msg.edit_text(f"📤 ({n}/{len(targets)}) «{hl.title or 'بدون عنوان'}» — {len(items)} مورد...", reply_markup=STOP_KB)
+        await tg_send(lambda: status_msg.edit_text(
+            f"📤 ({n}/{len(targets)}) شماره {hls.index(hl) + 1} «{hl.title or 'بدون عنوان'}» — {len(items)} مورد\n"
+            f"فرستاده شده تا الان: {total_sent}", reply_markup=STOP_KB))
         sent, failed = await send_items(c.bot, chat, items, f"{hl.title or 'بدون عنوان'}\n@{name}")
         total_sent += sent
         total_failed += failed
@@ -435,7 +464,8 @@ async def on_pick(u: Update, c: ContextTypes.DEFAULT_TYPE):
         note += f"\n⚠️ {total_failed} مورد دانلود/ارسال نشد."
     if budget <= 0 and len(targets) > 1:
         note += f"\n(سقف {MAX_ITEMS} مورد در هر درخواست؛ بقیه رو جدا انتخاب کن.)"
-    await status_msg.edit_text(note)
+    await tg_send(lambda: status_msg.edit_reply_markup(None))
+    await tg_send(lambda: c.bot.send_message(chat, note))
 
 
 async def run_pick(u: Update, c: ContextTypes.DEFAULT_TYPE):
@@ -458,7 +488,6 @@ async def on_stop(u: Update, c: ContextTypes.DEFAULT_TYPE):
     if chat in S.busy:
         S.stop.add(chat)
     await q.answer("⛔ در حال توقف...")
-
 
 async def on_numbers(u: Update, c: ContextTypes.DEFAULT_TYPE):
     if not allowed(u.effective_user.id):
@@ -494,6 +523,7 @@ async def post_init(app):
                                          "⚠️ اینستاگرام وارد نیست. /setsession مقدار_sessionid"))
         except TelegramError:
             pass
+
 
 def main():
     app = ApplicationBuilder().token(TOKEN).post_init(post_init).build()
