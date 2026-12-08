@@ -5,6 +5,7 @@
 این نسخه از instagrapi استفاده می‌کند که برای ورود با sessionid و دور زدن محدودیت IPهای سرور مناسب‌تر است.
 """
 import os, re, json, time, random, asyncio
+from types import SimpleNamespace
 import httpx
 from instagrapi import Client
 from instagrapi.exceptions import (
@@ -46,9 +47,14 @@ class State:
     alerts = {}            # کلید -> زمان آخرین هشدار
     lock = None            # فقط یک درخواست هم‌زمان به اینستاگرام
     total = 0
+    last = {}              # chat_id -> آخرین پیجی که لیستش اومده
+    busy = set()           # چت‌های در حال دانلود
+    stop = set()           # چت‌هایی که توقف زدن
 
 
 S = State()
+NUMS_RE = re.compile(r"^\s*\d+(?:[\s,،\-]+\d+)*\s*$")
+STOP_KB = InlineKeyboardMarkup([[Btn("⛔ توقف", callback_data="stop")]])
 
 
 # ---------- ابزارها ----------
@@ -259,6 +265,9 @@ async def send_items(bot, chat_id, items, caption):
 
     async with httpx.AsyncClient(timeout=120, follow_redirects=True) as client:
         for x in items:  # یکی‌یکی دانلود می‌شه تا رم سرور پر نشه
+            if chat_id in S.stop:
+                group = []
+                break
             data = await fetch_bytes(client, x['url'])
             if not data:
                 failed += 1
@@ -353,12 +362,13 @@ async def on_text(u: Update, c: ContextTypes.DEFAULT_TYPE):
         return await msg.edit_text(text_)
     if not hls:
         return await msg.edit_text(f"@{name} هایلایتی نداره.")
+    S.last[u.effective_chat.id] = name
     counts = [getattr(h, "media_count", 0) or 0 for h in hls]
     btns = [Btn(f"{i + 1}. {(h.title or 'بدون عنوان')[:18]} ({counts[i]})", callback_data=f"hl:{name}:{i}")
             for i, h in enumerate(hls)]
     rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
     rows.append([Btn(f"📥 همه‌ی هایلایت‌ها ({len(hls)})", callback_data=f"hl:{name}:all")])
-    await msg.edit_text(f"✨ @{name} — {len(hls)} هایلایت پیدا شد.\n🧮 مجموع مدیاها: {sum(counts)}\nکدوم رو بفرستم؟",
+    await msg.edit_text(f"✨ @{name} — {len(hls)} هایلایت پیدا شد.\n🧮 مجموع مدیاها: {sum(counts)}\nکدوم رو بفرستم؟\n(یا شماره‌ها رو بنویس، مثلاً: 1 5 12)",
                         reply_markup=InlineKeyboardMarkup(rows))
 
 
@@ -380,17 +390,17 @@ async def on_pick(u: Update, c: ContextTypes.DEFAULT_TYPE):
         return await q.answer(f"سقف ساعتی پر شده؛ حدود {mins} دقیقه‌ی دیگه.", show_alert=True)
     hls = cached[1]
     try:
-        targets = hls if which == "all" else [hls[int(which)]]
+        targets = hls if which == "all" else [hls[int(i)] for i in which.split(",")]
     except (ValueError, IndexError):
         return await q.answer()
     await q.answer("⏳ شروع شد")
     S.uses.setdefault(uid, []).append(time.time())
     chat = q.message.chat_id
-    status_msg = await c.bot.send_message(chat, f"⏳ در حال دریافت {len(targets)} هایلایت...")
+    status_msg = await c.bot.send_message(chat, f"⏳ در حال دریافت {len(targets)} هایلایت...", reply_markup=STOP_KB)
     total_sent = total_failed = 0
     budget = MAX_ITEMS
     for n, hl in enumerate(targets, 1):
-        if budget <= 0:
+        if budget <= 0 or chat in S.stop:
             break
         try:
             async with S.lock:
@@ -415,17 +425,62 @@ async def on_pick(u: Update, c: ContextTypes.DEFAULT_TYPE):
         budget -= len(items)
         if not items:
             continue
-        await status_msg.edit_text(f"📤 ({n}/{len(targets)}) «{hl.title or 'بدون عنوان'}» — {len(items)} مورد...")
+        await status_msg.edit_text(f"📤 ({n}/{len(targets)}) «{hl.title or 'بدون عنوان'}» — {len(items)} مورد...", reply_markup=STOP_KB)
         sent, failed = await send_items(c.bot, chat, items, f"{hl.title or 'بدون عنوان'}\n@{name}")
         total_sent += sent
         total_failed += failed
     S.total += 1
-    note = f"✅ تموم شد: {total_sent} مورد فرستاده شد."
+    note = f"{'⛔ متوقف شد' if chat in S.stop else '✅ تموم شد'}: {total_sent} مورد فرستاده شد."
     if total_failed:
         note += f"\n⚠️ {total_failed} مورد دانلود/ارسال نشد."
-    if budget <= 0 and which == "all":
+    if budget <= 0 and len(targets) > 1:
         note += f"\n(سقف {MAX_ITEMS} مورد در هر درخواست؛ بقیه رو جدا انتخاب کن.)"
     await status_msg.edit_text(note)
+
+
+async def run_pick(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    q = u.callback_query
+    chat = q.message.chat_id
+    if chat in S.busy:
+        return await q.answer("یه دانلود در حال انجامه؛ صبر کن یا توقف بزن.", show_alert=True)
+    S.busy.add(chat)
+    S.stop.discard(chat)
+    try:
+        await on_pick(u, c)
+    finally:
+        S.busy.discard(chat)
+        S.stop.discard(chat)
+
+
+async def on_stop(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    q = u.callback_query
+    chat = q.message.chat_id
+    if chat in S.busy:
+        S.stop.add(chat)
+    await q.answer("⛔ در حال توقف...")
+
+
+async def on_numbers(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    if not allowed(u.effective_user.id):
+        return await u.message.reply_text("این بات برای همه باز نیست.")
+    name = S.last.get(u.effective_chat.id)
+    if not name or name not in S.cache:
+        return await u.message.reply_text("اول یوزرنیم پیج رو بفرست.")
+    total = len(S.cache[name][1])
+    nums = list(dict.fromkeys(int(n) for n in re.findall(r"\d+", u.message.text)))
+    bad = [n for n in nums if not 1 <= n <= total]
+    if bad:
+        return await u.message.reply_text(
+            f"شماره‌ی نامعتبر: {' '.join(map(str, bad))}\nاز 1 تا {total} بنویس.")
+
+    async def answer(text=None, show_alert=False):
+        if show_alert:
+            await u.message.reply_text(text)
+
+    query = SimpleNamespace(
+        data=f"hl:{name}:{','.join(str(n - 1) for n in nums)}",
+        from_user=u.effective_user, message=u.message, answer=answer)
+    await run_pick(SimpleNamespace(callback_query=query), c)
 
 
 async def post_init(app):
@@ -440,7 +495,6 @@ async def post_init(app):
         except TelegramError:
             pass
 
-
 def main():
     app = ApplicationBuilder().token(TOKEN).post_init(post_init).build()
     app.add_handler(CommandHandler("start", start))
@@ -448,7 +502,9 @@ def main():
     app.add_handler(CommandHandler("id", myid))
     app.add_handler(CommandHandler("status", status))
     app.add_handler(CommandHandler("setsession", setsession))
-    app.add_handler(CallbackQueryHandler(on_pick, pattern=r"^hl:"))
+    app.add_handler(CallbackQueryHandler(run_pick, pattern=r"^hl:", block=False))
+    app.add_handler(CallbackQueryHandler(on_stop, pattern=r"^stop$"))
+    app.add_handler(MessageHandler(filters.Regex(NUMS_RE), on_numbers, block=False))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.run_polling()
 
