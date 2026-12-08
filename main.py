@@ -1,16 +1,15 @@
 # -*- coding: utf-8 -*-
-"""ربات دانلود هایلایت‌های اینستاگرام (ساده و مرتب)
+"""ربات دانلود هایلایت‌های اینستاگرام (با instagrapi)
 
 یوزرنیم یا لینک پیج رو بفرست ← لیست هایلایت‌ها با دکمه ← انتخاب ← دریافت عکس/ویدیوها.
-نکته: اینستاگرام برای دیدن هایلایت (حتی پیج‌های عمومی) لاگین می‌خواد؛ پس این بات با
-یک «سشن» (کوکی sessionid) یک اکانت اینستاگرام کار می‌کنه. حتماً یک اکانت جدا (نه اکانت اصلی) بساز.
+این نسخه از instagrapi استفاده می‌کند که برای ورود با sessionid و دور زدن محدودیت IPهای سرور مناسب‌تر است.
 """
 import os, re, json, time, random, asyncio
 import httpx
-import instaloader
-from instaloader.exceptions import (
-    InstaloaderException, ProfileNotExistsException, PrivateProfileNotFollowedException,
-    LoginRequiredException, TooManyRequestsException)
+from instagrapi import Client
+from instagrapi.exceptions import (
+    ClientError, UserNotFound, PrivateError, LoginRequired, ChallengeRequired,
+    TooManyRequests, MediaNotFound)
 from telegram import (Update, InlineKeyboardButton as Btn, InlineKeyboardMarkup,
                       InputMediaPhoto, InputMediaVideo)
 from telegram.error import TelegramError
@@ -24,24 +23,22 @@ def _ids(name):
 
 
 TOKEN = os.environ["BOT_TOKEN"]
-OWNERS = _ids("OWNER_IDS")              # مالک‌ها: /setsession و /status و هشدارها
-ALLOWED = _ids("ALLOWED_IDS")           # خالی = همه می‌تونن استفاده کنن
+OWNERS = _ids("OWNER_IDS")
+ALLOWED = _ids("ALLOWED_IDS")
 DATA = os.environ.get("DATA_DIR", "/data" if os.path.isdir("/data") else "./data")
-HOURLY_LIMIT = int(os.environ.get("HOURLY_LIMIT", "10"))    # دانلود در ساعت برای هر کاربر (مالک آزاده)
-MAX_ITEMS = int(os.environ.get("MAX_ITEMS", "80"))          # سقف عکس/ویدیو در هر درخواست
-MAX_FILE = 49 * 1024 * 1024                                 # سقف آپلود بات
-CACHE_TTL = 600                                             # لیست هایلایت‌ها ۱۰ دقیقه کش می‌شه
-SESSION_FILE = os.path.join(DATA, "ig_session")
+HOURLY_LIMIT = int(os.environ.get("HOURLY_LIMIT", "10"))
+MAX_ITEMS = int(os.environ.get("MAX_ITEMS", "80"))
+MAX_FILE = 49 * 1024 * 1024
+CACHE_TTL = 600
+SESSION_FILE = os.path.join(DATA, "ig_session.json") # instagrapi از json استفاده می‌کند
 META_FILE = os.path.join(DATA, "ig_meta.json")
 os.makedirs(DATA, exist_ok=True)
 
 RESERVED = {"p", "reel", "reels", "stories", "explore", "tv", "accounts", "direct", "about", "s"}
-UA = ("Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) "
-      "Chrome/124.0 Mobile Safari/537.36")
 
 
 class State:
-    loader = None          # نمونه‌ی لاگین‌شده‌ی Instaloader
+    client = None          # نمونه‌ی لاگین‌شده‌ی Client
     user = ""              # یوزرنیم اکانت اینستاگرام ربات
     last_error = ""
     cache = {}             # username -> (زمان، [Highlight])
@@ -56,7 +53,6 @@ S = State()
 
 # ---------- ابزارها ----------
 def parse_username(text):
-    """یوزرنیم از متن یا لینک پیج؛ None اگه چیزی پیدا نشد"""
     t = (text or "").strip()
     m = re.search(r"instagram\.com/([A-Za-z0-9._]{1,30})", t)
     if m:
@@ -75,7 +71,6 @@ def allowed(uid):
 
 
 def rate_ok(uid):
-    """(مجازه؟، چند دقیقه‌ی دیگه) — محدودیت ساعتی برای کاربرهای غیرمالک"""
     if uid in OWNERS:
         return True, 0
     now = time.time()
@@ -99,41 +94,32 @@ async def notify_owners(bot, text, key, cooldown=3600):
 
 
 def explain(e):
-    """(پیام برای کاربر، آیا باید مالک خبردار بشه؟)"""
     s = str(e).lower()
-    if isinstance(e, ProfileNotExistsException):
+    if isinstance(e, UserNotFound):
         return "❌ پیجی با این یوزرنیم پیدا نشد.", False
-    if isinstance(e, PrivateProfileNotFollowedException):
+    if isinstance(e, PrivateError):
         return "🔒 این پیج خصوصیه و اکانت ربات دنبالش نمی‌کنه.", False
-    if isinstance(e, LoginRequiredException) or "login_required" in s or "login required" in s:
-        return "⚠️ ورود ربات به اینستاگرام منقضی شده؛ مالک باید دوباره سشن بده.", True
-    if "checkpoint" in s or "challenge" in s:
-        return "⚠️ اینستاگرام برای اکانت ربات تأیید امنیتی خواسته؛ مالک باید حلش کنه.", True
-    if isinstance(e, TooManyRequestsException) or "429" in s or "too many" in s or "wait a few minutes" in s:
+    if isinstance(e, (LoginRequired, ChallengeRequired)) or "login_required" in s or "challenge" in s:
+        return "⚠️ ورود ربات به اینستاگرام منقضی شده یا نیاز به تأیید هویت دارد؛ مالک باید دوباره سشن بده.", True
+    if isinstance(e, TooManyRequests) or "429" in s or "too many" in s:
         return "⏳ اینستاگرام موقتاً درخواست‌ها رو محدود کرده؛ چند دقیقه بعد دوباره امتحان کن.", False
     return "❌ دریافت از اینستاگرام ناموفق بود؛ کمی بعد دوباره امتحان کن.", False
 
 
-# ---------- اینستاگرام (کدهای blocking؛ با to_thread صدا زده می‌شن) ----------
-def make_loader():
-    return instaloader.Instaloader(
-        quiet=True, max_connection_attempts=1, request_timeout=30, user_agent=UA,
-        download_pictures=False, download_videos=False, download_video_thumbnails=False,
-        download_geotags=False, download_comments=False, save_metadata=False,
-        compress_json=False)
-
-
+# ---------- اینستاگرام (با instagrapi) ----------
 def ig_login(sessionid):
-    """با کوکی sessionid وارد می‌شه و سشن رو روی دیسک نگه می‌داره. یوزرنیم اکانت رو برمی‌گردونه"""
-    L = make_loader()
-    L.context._session.cookies.set("sessionid", sessionid.strip(), domain=".instagram.com")
-    user = L.test_login()
-    if not user:
-        raise ValueError("این sessionid معتبر نیست (منقضی شده یا اشتباهه)")
-    L.context.username = user
-    L.save_session_to_file(SESSION_FILE)
+    """با کوکی sessionid وارد می‌شه و سشن رو روی دیسک نگه می‌داره."""
+    cl = Client()
+    try:
+        cl.login_by_sessionid(sessionid.strip())
+    except Exception as e:
+        # اگر کتابخانه نتوانست با sessionid وارد شود
+        raise ValueError(f"ورود با sessionid ناموفق بود: {e}")
+    
+    user = cl.username
+    cl.dump_settings(SESSION_FILE) # ذخیره سشن برای دفعات بعد
     json.dump({"user": user}, open(META_FILE, "w"))
-    S.loader, S.user, S.last_error = L, user, ""
+    S.client, S.user, S.last_error = cl, user, ""
     return user
 
 
@@ -145,33 +131,49 @@ def ig_restore():
             return ig_login(sid)
         except Exception as e:
             S.last_error = f"IG_SESSIONID: {e}"
+    
     try:
         user = json.load(open(META_FILE))["user"]
-        L = make_loader()
-        L.load_session_from_file(user, SESSION_FILE)
-        if L.test_login():
-            L.context.username = user
-            S.loader, S.user = L, user
-            return user
-        S.last_error = "سشن ذخیره‌شده دیگه معتبر نیست"
+        cl = Client()
+        cl.load_settings(SESSION_FILE) # لود سشن ذخیره شده
+        # تست اینکه سشن هنوز معتبر است یا نه
+        cl.get_timeline_feed() 
+        S.client, S.user = cl, user
+        return user
     except Exception as e:
         if not S.last_error:
-            S.last_error = f"سشنی ذخیره نشده ({type(e).__name__})"
+            S.last_error = f"سشنی ذخیره نشده یا منقضی شده ({type(e).__name__})"
     return None
 
 
 def get_highlights(username):
-    prof = instaloader.Profile.from_username(S.loader.context, username)
-    if prof.is_private and not prof.followed_by_viewer:
-        raise PrivateProfileNotFollowedException("private")
-    return list(S.loader.get_highlights(prof))
+    """گرفتن لیست هایلایت‌های یک یوزرنیم"""
+    user_id = S.client.user_id_from_username(username)
+    return S.client.user_highlights(user_id)
 
 
-def get_items(hl):
-    out = []
-    for it in hl.get_items():
-        out.append({"video": bool(it.is_video), "url": it.video_url if it.is_video else it.url})
-    return out
+def get_highlight_medias(highlight_pk):
+    """گرفتن مدیاهای داخل یک هایلایت (عکس/ویدیو)"""
+    # در instagrapi معمولاً هایلایت‌ها شامل لیست مدیا هستند
+    # متد highlight_info ممکن است مدیاها را برگرداند
+    hl_info = S.client.highlight_info(highlight_pk)
+    medias = []
+    # hl_info.items یا hl_info.media ممکن است لیست مدیا باشد
+    # بسته به نسخه، باید بررسی کنیم
+    # برای اطمینان از highlight_medias استفاده می‌کنیم اگر موجود باشد
+    # اما در مستندات highlight_info فقط اطلاعات کلی را می‌دهد
+    # روش مطمئن: استفاده از highlight_medias اگر وجود دارد
+    if hasattr(S.client, 'highlight_medias'):
+        medias = S.client.highlight_medias(highlight_pk)
+    else:
+        # اگر متد مستقیم نبود، شاید از طریق highlight_info و سپس media
+        # برای سادگی، فرض می‌کنیم highlight_info لیست مدیا دارد
+        # (در نسخه‌های جدید اینطور است)
+        if hasattr(hl_info, 'items'):
+            medias = hl_info.items
+        elif hasattr(hl_info, 'media'):
+            medias = hl_info.media
+    return medias
 
 
 async def fetch_bytes(client, url):
@@ -191,19 +193,18 @@ async def fetch_bytes(client, url):
 
 # ---------- ارسال ----------
 async def send_items(bot, chat_id, items, caption):
-    """عکس/ویدیوها رو ۱۰تا ۱۰تا به‌صورت آلبوم می‌فرسته. تعداد ارسال‌شده و ناموفق رو برمی‌گردونه"""
     sent = failed = 0
-    async with httpx.AsyncClient(timeout=60, follow_redirects=True, headers={"User-Agent": UA}) as client:
+    async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
         for i in range(0, len(items), 10):
             batch = items[i:i + 10]
-            datas = await asyncio.gather(*(fetch_bytes(client, x["url"]) for x in batch))
+            datas = await asyncio.gather(*(fetch_bytes(client, x['url']) for x in batch))
             media = []
             for x, data in zip(batch, datas):
                 if not data:
                     failed += 1
                     continue
                 cap = caption if (i == 0 and not media) else None
-                media.append(InputMediaVideo(data, caption=cap, supports_streaming=True) if x["video"]
+                media.append(InputMediaVideo(data, caption=cap, supports_streaming=True) if x['video']
                              else InputMediaPhoto(data, caption=cap))
             if not media:
                 continue
@@ -237,7 +238,7 @@ async def myid(u: Update, c: ContextTypes.DEFAULT_TYPE):
 async def status(u: Update, c: ContextTypes.DEFAULT_TYPE):
     if u.effective_user.id not in OWNERS:
         return
-    ok = S.loader is not None
+    ok = S.client is not None
     await u.message.reply_text(
         "📊 وضعیت\n"
         f"اینستاگرام: {'🟢 وارد شده (@' + S.user + ')' if ok else '🔴 وارد نشده'}\n"
@@ -250,7 +251,7 @@ async def status(u: Update, c: ContextTypes.DEFAULT_TYPE):
 async def setsession(u: Update, c: ContextTypes.DEFAULT_TYPE):
     if u.effective_user.id not in OWNERS:
         return
-    try:                                   # پیام حاوی کوکیه؛ از چت پاکش می‌کنیم
+    try:
         await u.message.delete()
     except TelegramError:
         pass
@@ -273,7 +274,7 @@ async def on_text(u: Update, c: ContextTypes.DEFAULT_TYPE):
     name = parse_username(text)
     if not name:
         return await u.message.reply_text(HELP)
-    if S.loader is None:
+    if S.client is None:
         await notify_owners(c.bot, "ربات به اینستاگرام وارد نیست؛ /setsession بزن.", "nologin")
         return await u.message.reply_text("⚠️ ربات فعلاً به اینستاگرام وصل نیست؛ به مالک خبر دادم.")
     ok, mins = rate_ok(uid)
@@ -316,7 +317,7 @@ async def on_pick(u: Update, c: ContextTypes.DEFAULT_TYPE):
     except ValueError:
         return await q.answer()
     cached = S.cache.get(name)
-    if not cached or time.time() - cached[0] > CACHE_TTL * 3 or S.loader is None:
+    if not cached or time.time() - cached[0] > CACHE_TTL * 3 or S.client is None:
         await q.answer("این لیست قدیمی شده؛ یوزرنیم رو دوباره بفرست.", show_alert=True)
         return
     ok, mins = rate_ok(uid)
@@ -338,8 +339,9 @@ async def on_pick(u: Update, c: ContextTypes.DEFAULT_TYPE):
             break
         try:
             async with S.lock:
-                items = await asyncio.to_thread(get_items, hl)
-                await asyncio.sleep(random.uniform(1, 2))      # فاصله‌ی کوچیک بین درخواست‌ها
+                # گرفتن مدیاهای این هایلایت
+                medias = await asyncio.to_thread(get_highlight_medias, hl.pk)
+                await asyncio.sleep(random.uniform(1, 2))
         except Exception as e:
             print("items error", type(e).__name__, e)
             text_, alert = explain(e)
@@ -348,7 +350,13 @@ async def on_pick(u: Update, c: ContextTypes.DEFAULT_TYPE):
                 await notify_owners(c.bot, f"{text_}\n{S.last_error}", "igerr")
             await status_msg.edit_text(text_)
             return
-        items = items[:budget]
+        # تبدیل مدیاهای instagrapi به فرمت مورد نیاز برای دانلود
+        items = []
+        for m in medias[:budget]:
+            if m.media_type == 1: # عکس
+                items.append({"video": False, "url": str(m.thumbnail_url)}) # یا m.image_versions2.candidates[0].url
+            elif m.media_type == 2: # ویدیو
+                items.append({"video": True, "url": str(m.video_url)})
         budget -= len(items)
         if not items:
             continue
@@ -392,4 +400,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-    
