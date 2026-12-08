@@ -44,7 +44,7 @@ class State:
     uses = {}              
     alerts = {}            
     lock = None            
-    active_jobs = {}       # جلوگیری از دانلود همزمان
+    active_jobs = {}       
 
 S = State()
 
@@ -181,25 +181,37 @@ async def download_worker(bot, chat_id, name, highlights):
         for i, hl in enumerate(highlights):
             hl_title = hl.title or 'بدون عنوان'
             try:
-                medias = await safe_ig_call(S.client.highlight_medias, hl.pk)
+                # 🔴 اینجا اصلاح شد: استفاده از highlight_info به جای highlight_medias
+                hl_info = await safe_ig_call(S.client.highlight_info, hl.pk)
+                medias = hl_info.items
                 
                 items = []
                 for m in medias:
-                    if m.media_type == 1: items.append({"video": False, "url": str(m.thumbnail_url)})
-                    elif m.media_type == 2: items.append({"video": True, "url": str(m.video_url)})
+                    if m.media_type == 1: # عکس
+                        items.append({"video": False, "url": str(m.thumbnail_url)})
+                    elif m.media_type == 2: # ویدیو
+                        items.append({"video": True, "url": str(m.video_url)})
                 
                 for j in range(0, len(items), 10):
                     batch = items[j:j+10]
                     sent = await send_media_group_safe(bot, chat_id, batch, f"📁 {hl_title} | @{name}")
                     total_sent += sent
                     total_failed += (len(batch) - sent)
+                    
+                    # آپدیت کردن پیام وضعیت بعد از هر ۱۰ تا
+                    try:
+                        await status_msg.edit_text(
+                            f"⏳ **در حال دانلود...**\n"
+                            f"هایلایت {i+1} از {len(highlights)}: `{hl_title}`\n"
+                            f"ارسال‌شده در این هایلایت: {j + sent} از {len(items)}\n"
+                            f"کل ارسال‌شده تاکنون: {total_sent} مدیا",
+                            parse_mode="Markdown"
+                        )
+                    except Exception:
+                        pass # اگر تلگرام اجازه ادیت نداد، برنامه متوقف نشود
+                        
                     await asyncio.sleep(random.uniform(*TG_BATCH_DELAY))
                 
-                await status_msg.edit_text(
-                    f"⏳ **در حال دانلود...**\n"
-                    f"هایلایت {i+1} از {len(highlights)}: `{hl_title}`\n"
-                    f"ارسال‌شده تاکنون: {total_sent} مدیا"
-                )
                 await asyncio.sleep(random.uniform(15, 30))
                 
             except Exception as e:
@@ -207,7 +219,7 @@ async def download_worker(bot, chat_id, name, highlights):
                 await asyncio.sleep(60) 
                 continue
                 
-        await status_msg.edit_text(f"✅ **پایان یافت!**\nکل مدیاهای ارسال‌شده: {total_sent}\nناموفق: {total_failed}")
+        await status_msg.edit_text(f"✅ **پایان یافت!**\nکل مدیاهای ارسال‌شده: {total_sent}\nناموفق: {total_failed}", parse_mode="Markdown")
         
     except asyncio.CancelledError:
         await status_msg.edit_text("🛑 دانلود متوقف شد.")
@@ -306,7 +318,9 @@ async def on_pick(u: Update, c: ContextTypes.DEFAULT_TYPE):
     await q.answer("⏳ در حال دریافت...")
     
     try:
-        medias = await safe_ig_call(S.client.highlight_medias, hl.pk)
+        hl_info = await safe_ig_call(S.client.highlight_info, hl.pk)
+        medias = hl_info.items
+        
         items = []
         for m in medias:
             if m.media_type == 1: items.append({"video": False, "url": str(m.thumbnail_url)})
