@@ -353,11 +353,12 @@ async def on_text(u: Update, c: ContextTypes.DEFAULT_TYPE):
         return await msg.edit_text(text_)
     if not hls:
         return await msg.edit_text(f"@{name} هایلایتی نداره.")
-    btns = [Btn(f"{i + 1}. {(h.title or 'بدون عنوان')[:22]}", callback_data=f"hl:{name}:{i}")
+    counts = [getattr(h, "media_count", 0) or 0 for h in hls]
+    btns = [Btn(f"{i + 1}. {(h.title or 'بدون عنوان')[:18]} ({counts[i]})", callback_data=f"hl:{name}:{i}")
             for i, h in enumerate(hls)]
     rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
     rows.append([Btn(f"📥 همه‌ی هایلایت‌ها ({len(hls)})", callback_data=f"hl:{name}:all")])
-    await msg.edit_text(f"✨ @{name} — {len(hls)} هایلایت پیدا شد. کدوم رو بفرستم؟",
+    await msg.edit_text(f"✨ @{name} — {len(hls)} هایلایت پیدا شد.\n🧮 مجموع مدیاها: {sum(counts)}\nکدوم رو بفرستم؟",
                         reply_markup=InlineKeyboardMarkup(rows))
 
 
