@@ -9,7 +9,7 @@ import httpx
 from instagrapi import Client
 from instagrapi.exceptions import (
     ClientError, UserNotFound, PrivateError, LoginRequired, ChallengeRequired,
-    TooManyRequests, MediaNotFound)
+    ClientThrottledError, MediaNotFound)
 from telegram import (Update, InlineKeyboardButton as Btn, InlineKeyboardMarkup,
                       InputMediaPhoto, InputMediaVideo)
 from telegram.error import TelegramError
