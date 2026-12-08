@@ -12,6 +12,7 @@ from instagrapi.exceptions import (
     ClientThrottledError, MediaNotFound)
 from telegram import (Update, InlineKeyboardButton as Btn, InlineKeyboardMarkup,
                       InputMediaPhoto, InputMediaVideo)
+from telegram import InputMediaPhoto, InputMediaVideo, InputMediaDocument
 from telegram.error import TelegramError
 from telegram.ext import (ApplicationBuilder, CommandHandler, MessageHandler,
                           CallbackQueryHandler, ContextTypes, filters)
@@ -178,19 +179,21 @@ def get_highlight_medias(highlight_pk):
 
 
 async def fetch_bytes(client, url):
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Referer": "https://www.instagram.com/"
+    }
     try:
-        async with client.stream("GET", url) as r:
+        async with client.stream("GET", url, headers=headers) as r:
             r.raise_for_status()
             buf = bytearray()
             async for chunk in r.aiter_bytes():
                 buf += chunk
-                if len(buf) > MAX_FILE:
-                    return None
+                if len(buf) > MAX_FILE: return None
             return bytes(buf)
     except Exception as e:
-        print("download error", type(e).__name__)
+        print("download error", type(e).__name__, e)
         return None
-
 
 # ---------- ارسال ----------
 async def send_items(bot, chat_id, items, caption):
@@ -209,13 +212,27 @@ async def send_items(bot, chat_id, items, caption):
                              else InputMediaPhoto(data, caption=cap))
             if not media:
                 continue
-            try:
-                await bot.send_media_group(chat_id, media, write_timeout=180, read_timeout=60)
-                sent += len(media)
-            except TelegramError as e:
-                print("send group error", e)
-                failed += len(media)
-            await asyncio.sleep(1)
+            
+            # اگر فقط یک فایل بود، به صورت تکی بفرست (نه آلبوم)
+            if len(media) == 1:
+                try:
+                    if isinstance(media[0], InputMediaPhoto):
+                        await bot.send_photo(chat_id, media[0].media, caption=media[0].caption)
+                    else:
+                        await bot.send_video(chat_id, media[0].media, caption=media[0].caption)
+                    sent += 1
+                except TelegramError as e:
+                    print("send single error", e)
+                    failed += 1
+            else:
+                try:
+                    await bot.send_media_group(chat_id, media, write_timeout=180, read_timeout=60)
+                    sent += len(media)
+                except TelegramError as e:
+                    print("send group error", e)
+                    failed += len(media)
+            
+            await asyncio.sleep(2) # کمی صبر بین ارسال‌ها
     return sent, failed
 
 
@@ -355,7 +372,10 @@ async def on_pick(u: Update, c: ContextTypes.DEFAULT_TYPE):
         items = []
         for m in medias[:budget]:
             if m.media_type == 1: # عکس
-                items.append({"video": False, "url": str(m.thumbnail_url)}) # یا m.image_versions2.candidates[0].url
+        url = str(m.thumbnail_url)
+        if hasattr(m, 'image_versions2') and m.image_versions2.candidates:
+            url = str(m.image_versions2.candidates[0].url)
+        items.append({"video": False, "url": url})  # یا m.image_versions2.candidates[0].url
             elif m.media_type == 2: # ویدیو
                 items.append({"video": True, "url": str(m.video_url)})
         budget -= len(items)
