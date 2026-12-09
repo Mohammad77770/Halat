@@ -48,6 +48,7 @@ class State:
     alerts = {}            # کلید -> زمان آخرین هشدار
     lock = None            # فقط یک درخواست هم‌زمان به اینستاگرام
     total = 0
+    report = {}            # chat_id -> مواردی که نرفتن
     sent_at = {}           # chat_id -> زمان آخرین ارسال
     last = {}              # chat_id -> آخرین پیجی که لیستش اومده
     busy = set()           # چت‌های در حال دانلود
@@ -231,7 +232,7 @@ async def pause(chat_id, seconds):
         await asyncio.sleep(1)
 
 
-async def send_group(bot, chat_id, group, caption):
+async def send_group(bot, chat_id, group, caption, bad):
     """group = لیست (آیتم، دیتا). اگر آلبوم رد شد، تک‌تک می‌فرسته."""
     kw = dict(write_timeout=300, read_timeout=120)
     if len(group) > 1:
@@ -256,11 +257,13 @@ async def send_group(bot, chat_id, group, caption):
                 chat_id, data, filename=name, caption=caption, **kw))
         sent += ok
         failed += not ok
+        if not ok:
+            bad.append(x)
         await asyncio.sleep(1.5)
     return sent, failed
 
 
-async def send_items(bot, chat_id, items, caption):
+async def send_items(bot, chat_id, items, caption, bad):
     sent = failed = 0
     group, size = [], 0
 
@@ -272,7 +275,7 @@ async def send_items(bot, chat_id, items, caption):
             if chat_id in S.stop:
                 group, size = [], 0
                 return
-            s, f = await send_group(bot, chat_id, group, caption)
+            s, f = await send_group(bot, chat_id, group, caption, bad)
             S.sent_at[chat_id] = time.time()
             sent += s
             failed += f
@@ -286,6 +289,7 @@ async def send_items(bot, chat_id, items, caption):
             data = await fetch_bytes(client, x['url'])
             if not data:
                 failed += 1
+                bad.append(x)
                 continue
             # حجم کل هر آلبوم باید زیر ۵۰ مگابایت باشه
             if len(group) == 10 or size + len(data) > 45 * 1024 * 1024:
@@ -294,6 +298,16 @@ async def send_items(bot, chat_id, items, caption):
             size += len(data)
         await flush()
     return sent, failed
+
+
+def to_items(medias, hl_pk, title, no):
+    items = []
+    for pos, m in enumerate(medias, 1):
+        if m.media_type in (1, 2):
+            video = m.media_type == 2
+            items.append({"video": video, "url": str(m.video_url if video else m.thumbnail_url),
+                          "pk": str(m.pk), "hl": hl_pk, "title": title, "no": no, "pos": pos})
+    return items
 
 
 # ---------- هندلرها ----------
@@ -383,9 +397,9 @@ async def on_text(u: Update, c: ContextTypes.DEFAULT_TYPE):
             for i, h in enumerate(hls)]
     rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
     rows.append([Btn(f"📥 همه‌ی هایلایت‌ها ({len(hls)})", callback_data=f"hl:{name}:all")])
+    rows.append([Btn("📊 شمارش عکس/فیلم", callback_data=f"cnt:{name}")])
     await msg.edit_text(f"✨ @{name} — {len(hls)} هایلایت پیدا شد.\n🧮 مجموع مدیاها: {sum(counts)}\nکدوم رو بفرستم؟\n(یا شماره‌ها رو بنویس، مثلاً: 1 5 12)",
                         reply_markup=InlineKeyboardMarkup(rows))
-
 
 async def on_pick(u: Update, c: ContextTypes.DEFAULT_TYPE):
     q = u.callback_query
@@ -414,6 +428,8 @@ async def on_pick(u: Update, c: ContextTypes.DEFAULT_TYPE):
     status_msg = await c.bot.send_message(chat, f"⏳ در حال دریافت {len(targets)} هایلایت...", reply_markup=STOP_KB)
     total_sent = total_failed = 0
     budget = 10**9 if uid in OWNERS else MAX_ITEMS  # مالک سقف نداره
+    bad, skipped, short = [], {}, []
+    photos = videos = 0
     for n, hl in enumerate(targets, 1):
         if budget <= 0 or chat in S.stop:
             break
@@ -439,23 +455,25 @@ async def on_pick(u: Update, c: ContextTypes.DEFAULT_TYPE):
                     "⏳ خطای اینستاگرام؛ ۱۰ دقیقه صبر می‌کنم و دوباره...", reply_markup=STOP_KB))
                 await pause(chat, 600)
         if medias is None:
+            skipped[hls.index(hl) + 1] = (hl.pk, hl.title)
             await tg_send(lambda: c.bot.send_message(
                 chat, f"⚠️ هایلایت شماره {hls.index(hl) + 1} گرفته نشد."))
             continue
         # تبدیل مدیاهای instagrapi به فرمت مورد نیاز برای دانلود
-        items = []
-        for m in medias[:budget]:
-            if m.media_type == 1: # عکس
-                items.append({"video": False, "url": str(m.thumbnail_url)}) # یا m.image_versions2.candidates[0].url
-            elif m.media_type == 2: # ویدیو
-                items.append({"video": True, "url": str(m.video_url)})
+        no = hls.index(hl) + 1
+        expected = getattr(hl, "media_count", 0) or 0
+        if expected > len(medias):
+            short.append((no, expected, len(medias)))
+        items = to_items(medias[:budget], hl.pk, hl.title, no)
+        videos += sum(x["video"] for x in items)
+        photos += sum(not x["video"] for x in items)
         budget -= len(items)
         if not items:
             continue
         await tg_send(lambda: status_msg.edit_text(
             f"📤 ({n}/{len(targets)}) شماره {hls.index(hl) + 1} «{hl.title or 'بدون عنوان'}» — {len(items)} مورد\n"
             f"فرستاده شده تا الان: {total_sent}", reply_markup=STOP_KB))
-        sent, failed = await send_items(c.bot, chat, items, f"{hl.title or 'بدون عنوان'}\n@{name}")
+        sent, failed = await send_items(c.bot, chat, items, f"{hl.title or 'بدون عنوان'}\n@{name}", bad)
         total_sent += sent
         total_failed += failed
     S.total += 1
@@ -464,22 +482,117 @@ async def on_pick(u: Update, c: ContextTypes.DEFAULT_TYPE):
         note += f"\n⚠️ {total_failed} مورد دانلود/ارسال نشد."
     if budget <= 0 and len(targets) > 1:
         note += f"\n(سقف {MAX_ITEMS} مورد در هر درخواست؛ بقیه رو جدا انتخاب کن.)"
+    note += f"\n🖼 عکس: {photos} | 🎬 فیلم: {videos}"
+    if short:
+        note += "\n\nاینستاگرام کمتر از عدد لیست تحویل داد:\n" + "\n".join(
+            f"هایلایت {no}: {got} از {exp}" for no, exp, got in short)
+    if skipped:
+        note += "\n\nهایلایت‌های گرفته‌نشده: " + " ".join(map(str, skipped))
+    if bad:
+        note += "\n\nارسال‌نشده‌ها:\n" + "\n".join(
+            f"هایلایت {x['no']}، مورد {x['pos']} ({'فیلم' if x['video'] else 'عکس'})" for x in bad)
+    S.report[chat] = {"name": name, "bad": bad, "skipped": skipped}
+    kb = None
+    if bad or skipped:
+        kb = InlineKeyboardMarkup([[Btn("🔁 فقط ناموفق‌ها رو بفرست", callback_data="retry")]])
     await tg_send(lambda: status_msg.edit_reply_markup(None))
-    await tg_send(lambda: c.bot.send_message(chat, note))
+    await tg_send(lambda: c.bot.send_message(chat, note[:4000], reply_markup=kb))
 
 
-async def run_pick(u: Update, c: ContextTypes.DEFAULT_TYPE):
+async def on_retry(u: Update, c: ContextTypes.DEFAULT_TYPE):
     q = u.callback_query
     chat = q.message.chat_id
-    if chat in S.busy:
-        return await q.answer("یه دانلود در حال انجامه؛ صبر کن یا توقف بزن.", show_alert=True)
-    S.busy.add(chat)
-    S.stop.discard(chat)
-    try:
-        await on_pick(u, c)
-    finally:
-        S.busy.discard(chat)
+    rep_ = S.report.get(chat)
+    if not allowed(q.from_user.id) or not rep_ or S.client is None:
+        return await q.answer("چیزی برای ارسال دوباره نیست.", show_alert=True)
+    await q.answer("⏳ شروع شد")
+    status_msg = await c.bot.send_message(chat, "🔁 ارسال دوباره‌ی ناموفق‌ها...", reply_markup=STOP_KB)
+    want = {}  # hl_pk -> (title, no, مجموعه pk مدیاها یا None یعنی همه)
+    for x in rep_["bad"]:
+        want.setdefault(x["hl"], (x["title"], x["no"], set()))[2].add(x["pk"])
+    for no, (pk, title) in rep_["skipped"].items():
+        want[pk] = (title, no, None)
+    bad, skipped, total = [], {}, 0
+    for pk, (title, no, ids) in want.items():
+        items = None
+        if chat not in S.stop:
+            try:
+                async with S.lock:
+                    medias = await asyncio.to_thread(get_highlight_medias, pk)  # لینک تازه
+                    await asyncio.sleep(random.uniform(3, 8))
+                items = [x for x in to_items(medias, pk, title, no) if ids is None or x["pk"] in ids]
+            except Exception as e:
+                print("retry error", type(e).__name__, e)
+        if items is None:
+            if ids is None:
+                skipped[no] = (pk, title)
+            else:
+                bad += [x for x in rep_["bad"] if x["hl"] == pk]
+            continue
+        sent, _ = await send_items(c.bot, chat, items, f"{title or 'بدون عنوان'}\n@{rep_['name']}", bad)
+        total += sent
+    if chat not in S.stop:  # اگه توقف زده بشه، لیست قبلی می‌مونه
+        S.report[chat] = {"name": rep_["name"], "bad": bad, "skipped": skipped}
+    await tg_send(lambda: status_msg.edit_text(
+        f"🔁 {total} مورد فرستاده شد. باقی‌مونده: {len(bad)} مورد، {len(skipped)} هایلایت."))
+
+
+async def on_count(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    q = u.callback_query
+    chat = q.message.chat_id
+    name = q.data.split(":")[1]
+    cached = S.cache.get(name)
+    if not allowed(q.from_user.id) or not cached or S.client is None:
+        return await q.answer("لیست قدیمی شده؛ یوزرنیم رو دوباره بفرست.", show_alert=True)
+    await q.answer("⏳ شروع شد")
+    hls = cached[1]
+    status_msg = await c.bot.send_message(chat, "📊 در حال شمارش...", reply_markup=STOP_KB)
+    photos = videos = 0
+    diff = []
+    for no, hl in enumerate(hls, 1):
+        if chat in S.stop:
+            break
+        try:
+            async with S.lock:
+                medias = await asyncio.to_thread(get_highlight_medias, hl.pk)
+                await asyncio.sleep(random.uniform(3, 8))
+        except Exception as e:
+            print("count error", type(e).__name__, e)
+            diff.append(f"هایلایت {no}: خوانده نشد")
+            continue
+        items = to_items(medias, hl.pk, hl.title, no)
+        videos += sum(x["video"] for x in items)
+        photos += sum(not x["video"] for x in items)
+        expected = getattr(hl, "media_count", 0) or 0
+        if expected != len(items):
+            diff.append(f"هایلایت {no}: {len(items)} از {expected}")
+        if no % 10 == 0:
+            await tg_send(lambda: status_msg.edit_text(
+                f"📊 {no}/{len(hls)} ...", reply_markup=STOP_KB))
+    note = (f"📊 @{name}{' (ناقص، متوقف شد)' if chat in S.stop else ''}\n"
+            f"🖼 عکس: {photos}\n🎬 فیلم: {videos}\nجمع: {photos + videos}")
+    if diff:
+        note += "\n\nاختلاف با عدد لیست:\n" + "\n".join(diff)
+    await tg_send(lambda: status_msg.edit_text(note[:4000]))
+
+
+def exclusive(func):
+    async def wrapper(u: Update, c: ContextTypes.DEFAULT_TYPE):
+        q = u.callback_query
+        chat = q.message.chat_id
+        if chat in S.busy:
+            return await q.answer("یه کار در حال انجامه؛ صبر کن یا توقف بزن.", show_alert=True)
+        S.busy.add(chat)
         S.stop.discard(chat)
+        try:
+            await func(u, c)
+        finally:
+            S.busy.discard(chat)
+            S.stop.discard(chat)
+    return wrapper
+
+
+run_pick = exclusive(on_pick)
 
 
 async def on_stop(u: Update, c: ContextTypes.DEFAULT_TYPE):
@@ -488,6 +601,7 @@ async def on_stop(u: Update, c: ContextTypes.DEFAULT_TYPE):
     if chat in S.busy:
         S.stop.add(chat)
     await q.answer("⛔ در حال توقف...")
+
 
 async def on_numbers(u: Update, c: ContextTypes.DEFAULT_TYPE):
     if not allowed(u.effective_user.id):
@@ -533,6 +647,8 @@ def main():
     app.add_handler(CommandHandler("status", status))
     app.add_handler(CommandHandler("setsession", setsession))
     app.add_handler(CallbackQueryHandler(run_pick, pattern=r"^hl:", block=False))
+    app.add_handler(CallbackQueryHandler(exclusive(on_retry), pattern=r"^retry$", block=False))
+    app.add_handler(CallbackQueryHandler(exclusive(on_count), pattern=r"^cnt:", block=False))
     app.add_handler(CallbackQueryHandler(on_stop, pattern=r"^stop$"))
     app.add_handler(MessageHandler(filters.Regex(NUMS_RE), on_numbers, block=False))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
