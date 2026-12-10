@@ -34,6 +34,9 @@ CACHE_TTL = 600
 BATCH_DELAY = int(os.environ.get("BATCH_DELAY", "30"))  # ثانیه فاصله بین آلبوم‌ها
 SESSION_FILE = os.path.join(DATA, "ig_session.json") # instagrapi از json استفاده می‌کند
 META_FILE = os.path.join(DATA, "ig_meta.json")
+WATCH_FILE = os.path.join(DATA, "watch.json")
+WATCH_EVERY = int(os.environ.get("WATCH_INTERVAL", "300"))   # ثانیه بین چک‌ها
+HL_EVERY = int(os.environ.get("WATCH_HL_EVERY", "6"))        # هایلایت هر چند دور یک‌بار چک بشه
 os.makedirs(DATA, exist_ok=True)
 
 RESERVED = {"p", "reel", "reels", "stories", "explore", "tv", "accounts", "direct", "about", "s"}
@@ -401,6 +404,7 @@ async def on_text(u: Update, c: ContextTypes.DEFAULT_TYPE):
     await msg.edit_text(f"✨ @{name} — {len(hls)} هایلایت پیدا شد.\n🧮 مجموع مدیاها: {sum(counts)}\nکدوم رو بفرستم؟\n(یا شماره‌ها رو بنویس، مثلاً: 1 5 12)",
                         reply_markup=InlineKeyboardMarkup(rows))
 
+
 async def on_pick(u: Update, c: ContextTypes.DEFAULT_TYPE):
     q = u.callback_query
     uid = q.from_user.id
@@ -626,7 +630,177 @@ async def on_numbers(u: Update, c: ContextTypes.DEFAULT_TYPE):
     await run_pick(SimpleNamespace(callback_query=query), c)
 
 
+# ---------- زیر نظر گرفتن پیج‌ها ----------
+W = {}
+if os.path.exists(WATCH_FILE):
+    try:
+        with open(WATCH_FILE, encoding="utf-8") as f:
+            W = json.load(f)
+    except Exception as e:
+        print("watch load error", e)
+
+
+def watch_save():
+    with open(WATCH_FILE, "w", encoding="utf-8") as f:
+        json.dump(W, f, ensure_ascii=False)
+
+
+def expand(medias):
+    """آلبوم‌ها رو به تک‌تک عکس/فیلم‌هاشون باز می‌کنه."""
+    for m in medias:
+        if m.media_type == 8:
+            for r in m.resources:
+                yield m, r
+        else:
+            yield m, m
+
+
+def watch_items(medias, title=None):
+    items = []
+    for src, m in expand(medias):
+        for x in to_items([m], 0, title, 0):
+            x["src"] = str(src.pk)
+            items.append(x)
+    return items
+
+
+def watch_fetch(uid, with_hl):
+    """سه درخواست اینستاگرام پشت سر هم، با فاصله (داخل thread)."""
+    stories = S.client.user_stories(uid)
+    time.sleep(random.uniform(2, 5))
+    posts = S.client.user_medias(uid, 6)
+    hls = None
+    if with_hl:
+        time.sleep(random.uniform(2, 5))
+        hls = S.client.user_highlights(uid)
+    return stories, posts, hls
+
+
+async def watch_check(bot, name, e, with_hl, baseline=False):
+    async with S.lock:
+        stories, posts, hls = await asyncio.to_thread(watch_fetch, e["uid"], with_hl or baseline)
+    if baseline:  # اولین بار: هرچی هست رو «دیده‌شده» حساب کن، چیزی نفرست
+        e["stories"] = [str(m.pk) for m in stories]
+        e["posts"] = [str(m.pk) for m in posts]
+        e["hls"] = {str(h.pk): (h.media_count or 0) for h in hls}
+        return
+    chat, fails = e["chat"], e.setdefault("fails", {})
+
+    async def deliver(kind, items, seen_list):
+        bad = []
+        if items:
+            await send_items(bot, chat, items, kind, bad)
+        bad_src = {x["src"] for x in bad}
+        for src in dict.fromkeys(x["src"] for x in items):
+            if src in bad_src:
+                fails[src] = fails.get(src, 0) + 1
+                if fails[src] < 3:
+                    continue  # دور بعد دوباره امتحان می‌شه
+                await tg_send(lambda: bot.send_message(chat, f"⚠️ یه مورد از @{name} بعد از ۳ بار تلاش نرفت و رد شد."))
+            seen_list(src)
+
+    new_st = sorted((m for m in stories if str(m.pk) not in e["stories"]), key=lambda m: m.taken_at)
+    seen = lambda src: e["stories"].append(src)
+    items = watch_items(new_st)
+    await deliver(f"📖 استوری جدید @{name}", items, seen)
+    for m in new_st:  # استوری بدون عکس/ویدیوی قابل‌دانلود هم دیده‌شده حساب می‌شه
+        if str(m.pk) not in e["stories"] and not any(x["src"] == str(m.pk) for x in items):
+            e["stories"].append(str(m.pk))
+    e["stories"] = e["stories"][-300:]
+
+    new_posts = [m for m in reversed(posts) if str(m.pk) not in e["posts"]]
+    items = watch_items(new_posts)
+    await deliver(f"🖼 پست جدید @{name}", items, lambda src: e["posts"].append(src))
+    for m in new_posts:
+        if str(m.pk) not in e["posts"] and not any(x["src"] == str(m.pk) for x in items):
+            e["posts"].append(str(m.pk))
+    e["posts"] = e["posts"][-100:]
+
+    for h in hls or []:
+        pk, cnt = str(h.pk), h.media_count or 0
+        old = e["hls"].get(pk)
+        if old is not None and cnt <= old:
+            e["hls"][pk] = cnt
+            continue
+        async with S.lock:
+            medias = await asyncio.to_thread(get_highlight_medias, h.pk)
+            await asyncio.sleep(random.uniform(3, 8))
+        if old is not None:  # هایلایت قدیمی که مورد جدید گرفته: فقط آخری‌ها
+            medias = medias[-(cnt - old):]
+        items = watch_items(medias)
+        bad = []
+        await send_items(bot, chat, items, f"✨ هایلایت «{h.title or 'بدون عنوان'}» @{name}", bad)
+        if not bad:
+            e["hls"][pk] = cnt
+    watch_save()
+
+
+async def watch_loop(app):
+    await asyncio.sleep(30)
+    cycle = 0
+    while True:
+        cycle += 1
+        for name, e in list(W.items()):
+            if S.client is None:
+                break
+            try:
+                await watch_check(app.bot, name, e, with_hl=(cycle % HL_EVERY == 0))
+            except Exception as ex:
+                print("watch error", name, type(ex).__name__, ex)
+                text_, alert = explain(ex)
+                S.last_error = f"watch {name}: {type(ex).__name__}: {str(ex)[:100]}"
+                if alert:
+                    await notify_owners(app.bot, f"{text_}\n{S.last_error}", "watch")
+                    await asyncio.sleep(1800)  # سشن/محدودیت: نیم‌ساعت استراحت
+                    break
+            await asyncio.sleep(random.uniform(5, 15))
+        await asyncio.sleep(WATCH_EVERY * random.uniform(0.8, 1.3))
+
+
+async def watch_cmd(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    if u.effective_user.id not in OWNERS:
+        return
+    name = parse_username(" ".join(c.args)) if c.args else None
+    if not name:
+        return await u.message.reply_text("مثال: /watch natgeo")
+    if S.client is None:
+        return await u.message.reply_text("اول به اینستاگرام وصل شو: /setsession")
+    msg = await u.message.reply_text(f"🔎 در حال ثبت @{name} ...")
+    try:
+        async with S.lock:
+            uid = await asyncio.to_thread(S.client.user_id_from_username, name)
+        e = {"uid": str(uid), "chat": u.effective_chat.id, "stories": [], "posts": [], "hls": {}}
+        await watch_check(c.bot, name, e, with_hl=True, baseline=True)
+    except Exception as ex:
+        text_, _ = explain(ex)
+        return await msg.edit_text(f"❌ {text_}")
+    W[name] = e
+    watch_save()
+    await msg.edit_text(
+        f"✅ @{name} زیر نظره.\nاز الان فقط استوری، پست و هایلایت جدید می‌فرسته "
+        f"(الان: {len(e['stories'])} استوری، {len(e['posts'])} پست، {len(e['hls'])} هایلایت ثبت شد، ارسال نمی‌شن).\n"
+        f"چک هر حدود {WATCH_EVERY // 60} دقیقه؛ هایلایت هر {WATCH_EVERY * HL_EVERY // 60} دقیقه.")
+
+
+async def unwatch_cmd(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    if u.effective_user.id not in OWNERS:
+        return
+    name = parse_username(" ".join(c.args)) if c.args else None
+    if W.pop(name, None):
+        watch_save()
+        return await u.message.reply_text(f"🛑 @{name} از لیست حذف شد.")
+    await u.message.reply_text("این پیج توی لیست نیست.")
+
+
+async def watchlist_cmd(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    if u.effective_user.id not in OWNERS:
+        return
+    await u.message.reply_text(
+        "👁 زیر نظر:\n" + "\n".join(f"@{n}" for n in W) if W else "لیست خالیه. /watch یوزرنیم")
+
+
 async def post_init(app):
+    app.bot_data["watch_task"] = asyncio.create_task(watch_loop(app))
     S.lock = asyncio.Lock()
     user = await asyncio.to_thread(ig_restore)
     print("instagram login:", user or f"NO ({S.last_error})")
@@ -645,6 +819,9 @@ def main():
     app.add_handler(CommandHandler("help", start))
     app.add_handler(CommandHandler("id", myid))
     app.add_handler(CommandHandler("status", status))
+    app.add_handler(CommandHandler("watch", watch_cmd))
+    app.add_handler(CommandHandler("unwatch", unwatch_cmd))
+    app.add_handler(CommandHandler("watchlist", watchlist_cmd))
     app.add_handler(CommandHandler("setsession", setsession))
     app.add_handler(CallbackQueryHandler(run_pick, pattern=r"^hl:", block=False))
     app.add_handler(CallbackQueryHandler(exclusive(on_retry), pattern=r"^retry$", block=False))
