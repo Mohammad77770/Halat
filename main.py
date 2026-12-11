@@ -35,7 +35,9 @@ BATCH_DELAY = int(os.environ.get("BATCH_DELAY", "30"))  # ثانیه فاصله 
 SESSION_FILE = os.path.join(DATA, "ig_session.json") # instagrapi از json استفاده می‌کند
 META_FILE = os.path.join(DATA, "ig_meta.json")
 WATCH_FILE = os.path.join(DATA, "watch.json")
-WATCH_EVERY = int(os.environ.get("WATCH_INTERVAL", "300"))   # ثانیه بین چک‌ها
+WATCH_MIN = int(os.environ.get("WATCH_MIN", "1"))   # حداقل دقیقه بین چک‌ها
+WATCH_MAX = int(os.environ.get("WATCH_MAX", "8"))   # حداکثر دقیقه
+WATCH_EVERY = (WATCH_MIN + WATCH_MAX) * 30           # میانگین به ثانیه (فقط برای نمایش)
 HL_EVERY = int(os.environ.get("WATCH_HL_EVERY", "6"))        # هایلایت هر چند دور یک‌بار چک بشه
 os.makedirs(DATA, exist_ok=True)
 
@@ -51,6 +53,9 @@ class State:
     alerts = {}            # کلید -> زمان آخرین هشدار
     lock = None            # فقط یک درخواست هم‌زمان به اینستاگرام
     total = 0
+    mode = {}              # chat_id -> video | voice
+    small = {}             # chat_id -> فشرده‌سازی ویدیو
+    noaudio = {}           # chat_id -> فیلم‌های بی‌صدا که ویس نشدن
     report = {}            # chat_id -> مواردی که نرفتن
     sent_at = {}           # chat_id -> زمان آخرین ارسال
     last = {}              # chat_id -> آخرین پیجی که لیستش اومده
@@ -60,6 +65,61 @@ class State:
 
 S = State()
 NUMS_RE = re.compile(r"^\s*\d+(?:[\s,،\-]+\d+)*\s*$")
+def _find_ffmpeg():
+    import shutil
+    path = shutil.which("ffmpeg")
+    if path:
+        return path
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+
+FFMPEG = _find_ffmpeg()
+DEFAULT_SMALL = os.environ.get("DEFAULT_SMALL", "1") == "1"
+print("ffmpeg:", FFMPEG or "NOT FOUND")
+
+
+def prefs(chat):
+    return S.mode.get(chat, "video"), S.small.get(chat, DEFAULT_SMALL)
+
+
+async def run_ffmpeg(data, args, out_ext):
+    """بایت‌های ویدیو رو با ffmpeg تبدیل می‌کنه؛ اگه نشد None."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        src, dst = os.path.join(d, "in.mp4"), os.path.join(d, "out" + out_ext)
+        with open(src, "wb") as f:
+            f.write(data)
+        try:
+            p = await asyncio.create_subprocess_exec(
+                FFMPEG, "-y", "-loglevel", "error", "-i", src, *args, dst,
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+            _, err = await asyncio.wait_for(p.communicate(), timeout=240)
+        except Exception as e:
+            print("ffmpeg error", type(e).__name__, e)
+            return None
+        if p.returncode != 0 or not os.path.exists(dst):
+            print("ffmpeg failed:", (err or b"")[-200:].decode("utf-8", "replace"))
+            return None
+        with open(dst, "rb") as f:
+            return f.read()
+
+
+async def to_voice(data):  # None یعنی صدا نداره یا تبدیل نشد
+    return await run_ffmpeg(data, ["-vn", "-c:a", "libopus", "-b:a", "32k", "-ar", "48000",
+                                   "-application", "voip", "-f", "ogg"], ".ogg")
+
+
+async def compress(data):
+    out = await run_ffmpeg(data, [
+        "-vf", "scale=-2:'min(480,ih)'", "-c:v", "libx264", "-preset", "veryfast", "-crf", "30",
+        "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "64k", "-movflags", "+faststart"], ".mp4")
+    return out if out and len(out) < len(data) else data
+
+
 STOP_KB = InlineKeyboardMarkup([[Btn("⛔ توقف", callback_data="stop")]])
 
 
@@ -294,6 +354,24 @@ async def send_items(bot, chat_id, items, caption, bad):
                 failed += 1
                 bad.append(x)
                 continue
+            if x['video'] and FFMPEG:
+                mode, small = prefs(chat_id)
+                if mode == "voice":
+                    await flush()
+                    voice = await to_voice(data)
+                    if voice is None:
+                        S.noaudio[chat_id] = S.noaudio.get(chat_id, 0) + 1
+                        continue
+                    ok = await tg_send(lambda: bot.send_voice(
+                        chat_id, voice, caption=caption, write_timeout=300, read_timeout=120))
+                    sent += ok
+                    failed += not ok
+                    if not ok:
+                        bad.append(x)
+                    await pause(chat_id, 2)
+                    continue
+                if small:
+                    data = await compress(data)
             # حجم کل هر آلبوم باید زیر ۵۰ مگابایت باشه
             if len(group) == 10 or size + len(data) > 45 * 1024 * 1024:
                 await flush()
@@ -360,6 +438,42 @@ async def setsession(u: Update, c: ContextTypes.DEFAULT_TYPE):
     await c.bot.send_message(u.effective_chat.id, f"✅ وارد شد: @{user}\n(پیام حاوی کوکی از چت پاک شد)")
 
 
+def build_rows(chat, name, hls):
+    mode, small = prefs(chat)
+    counts = [getattr(h, "media_count", 0) or 0 for h in hls]
+    rows = [[Btn("🎬 فیلم" + (" ✅" if mode == "video" else ""), callback_data=f"mode:video:{name}"),
+             Btn("🎙 ویس" + (" ✅" if mode == "voice" else ""), callback_data=f"mode:voice:{name}")],
+            [Btn("📉 کم‌حجم: " + ("روشن ✅" if small else "خاموش"), callback_data=f"mode:small:{name}")]]
+    btns = [Btn(f"{i + 1}. {(h.title or 'بدون عنوان')[:18]} ({counts[i]})", callback_data=f"hl:{name}:{i}")
+            for i, h in enumerate(hls)]
+    rows += [btns[i:i + 2] for i in range(0, len(btns), 2)]
+    rows.append([Btn(f"📥 همه‌ی هایلایت‌ها ({len(hls)})", callback_data=f"hl:{name}:all")])
+    rows.append([Btn("📊 شمارش عکس/فیلم", callback_data=f"cnt:{name}")])
+    return rows
+
+
+async def on_mode(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    q = u.callback_query
+    if not allowed(q.from_user.id):
+        return await q.answer()
+    _, what, name = q.data.split(":", 2)
+    chat = q.message.chat_id
+    cached = S.cache.get(name)
+    if not cached:
+        return await q.answer("لیست قدیمی شده؛ یوزرنیم رو دوباره بفرست.", show_alert=True)
+    if what in ("voice", "small") and not FFMPEG:
+        return await q.answer("ffmpeg روی سرور نیست؛ imageio-ffmpeg رو به requirements اضافه کن.", show_alert=True)
+    if what == "small":
+        S.small[chat] = not prefs(chat)[1]
+    else:
+        S.mode[chat] = what
+    try:
+        await q.edit_message_reply_markup(InlineKeyboardMarkup(build_rows(chat, name, cached[1])))
+    except TelegramError:
+        pass
+    await q.answer("✅")
+
+
 async def on_text(u: Update, c: ContextTypes.DEFAULT_TYPE):
     uid, text = u.effective_user.id, u.message.text or ""
     if not allowed(uid):
@@ -396,11 +510,7 @@ async def on_text(u: Update, c: ContextTypes.DEFAULT_TYPE):
         return await msg.edit_text(f"@{name} هایلایتی نداره.")
     S.last[u.effective_chat.id] = name
     counts = [getattr(h, "media_count", 0) or 0 for h in hls]
-    btns = [Btn(f"{i + 1}. {(h.title or 'بدون عنوان')[:18]} ({counts[i]})", callback_data=f"hl:{name}:{i}")
-            for i, h in enumerate(hls)]
-    rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
-    rows.append([Btn(f"📥 همه‌ی هایلایت‌ها ({len(hls)})", callback_data=f"hl:{name}:all")])
-    rows.append([Btn("📊 شمارش عکس/فیلم", callback_data=f"cnt:{name}")])
+    rows = build_rows(u.effective_chat.id, name, hls)
     await msg.edit_text(f"✨ @{name} — {len(hls)} هایلایت پیدا شد.\n🧮 مجموع مدیاها: {sum(counts)}\nکدوم رو بفرستم؟\n(یا شماره‌ها رو بنویس، مثلاً: 1 5 12)",
                         reply_markup=InlineKeyboardMarkup(rows))
 
@@ -487,6 +597,8 @@ async def on_pick(u: Update, c: ContextTypes.DEFAULT_TYPE):
     if budget <= 0 and len(targets) > 1:
         note += f"\n(سقف {MAX_ITEMS} مورد در هر درخواست؛ بقیه رو جدا انتخاب کن.)"
     note += f"\n🖼 عکس: {photos} | 🎬 فیلم: {videos}"
+    if S.noaudio.get(chat):
+        note += f"\n🔇 {S.noaudio[chat]} فیلم صدا نداشت و ویس نشد."
     if short:
         note += "\n\nاینستاگرام کمتر از عدد لیست تحویل داد:\n" + "\n".join(
             f"هایلایت {no}: {got} از {exp}" for no, exp, got in short)
@@ -588,6 +700,7 @@ def exclusive(func):
             return await q.answer("یه کار در حال انجامه؛ صبر کن یا توقف بزن.", show_alert=True)
         S.busy.add(chat)
         S.stop.discard(chat)
+        S.noaudio[chat] = 0
         try:
             await func(u, c)
         finally:
@@ -738,6 +851,7 @@ async def watch_check(bot, name, e, with_hl, baseline=False):
 async def watch_loop(app):
     await asyncio.sleep(30)
     cycle = 0
+    last = 0
     while True:
         cycle += 1
         for name, e in list(W.items()):
@@ -754,7 +868,9 @@ async def watch_loop(app):
                     await asyncio.sleep(1800)  # سشن/محدودیت: نیم‌ساعت استراحت
                     break
             await asyncio.sleep(random.uniform(5, 15))
-        await asyncio.sleep(WATCH_EVERY * random.uniform(0.8, 1.3))
+        last = random.choice([m for m in range(WATCH_MIN, WATCH_MAX + 1) if m != last])
+        print("next watch check in", last, "min")
+        await asyncio.sleep(last * 60)
 
 
 async def watch_cmd(u: Update, c: ContextTypes.DEFAULT_TYPE):
@@ -779,7 +895,7 @@ async def watch_cmd(u: Update, c: ContextTypes.DEFAULT_TYPE):
     await msg.edit_text(
         f"✅ @{name} زیر نظره.\nاز الان فقط استوری، پست و هایلایت جدید می‌فرسته "
         f"(الان: {len(e['stories'])} استوری، {len(e['posts'])} پست، {len(e['hls'])} هایلایت ثبت شد، ارسال نمی‌شن).\n"
-        f"چک هر حدود {WATCH_EVERY // 60} دقیقه؛ هایلایت هر {WATCH_EVERY * HL_EVERY // 60} دقیقه.")
+        f"چک با فاصله‌ی تصادفی {WATCH_MIN} تا {WATCH_MAX} دقیقه (بدون تکرار پشت‌سرهم)؛ هایلایت هر {HL_EVERY} دور.")
 
 
 async def unwatch_cmd(u: Update, c: ContextTypes.DEFAULT_TYPE):
@@ -812,7 +928,6 @@ async def post_init(app):
         except TelegramError:
             pass
 
-
 def main():
     app = ApplicationBuilder().token(TOKEN).post_init(post_init).build()
     app.add_handler(CommandHandler("start", start))
@@ -826,6 +941,7 @@ def main():
     app.add_handler(CallbackQueryHandler(run_pick, pattern=r"^hl:", block=False))
     app.add_handler(CallbackQueryHandler(exclusive(on_retry), pattern=r"^retry$", block=False))
     app.add_handler(CallbackQueryHandler(exclusive(on_count), pattern=r"^cnt:", block=False))
+    app.add_handler(CallbackQueryHandler(on_mode, pattern=r"^mode:"))
     app.add_handler(CallbackQueryHandler(on_stop, pattern=r"^stop$"))
     app.add_handler(MessageHandler(filters.Regex(NUMS_RE), on_numbers, block=False))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
