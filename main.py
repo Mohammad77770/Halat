@@ -35,6 +35,12 @@ BATCH_DELAY = int(os.environ.get("BATCH_DELAY", "30"))  # ثانیه فاصله 
 SESSION_FILE = os.path.join(DATA, "ig_session.json") # instagrapi از json استفاده می‌کند
 META_FILE = os.path.join(DATA, "ig_meta.json")
 WATCH_FILE = os.path.join(DATA, "watch.json")
+IG_DELAY_MIN = float(os.environ.get("IG_DELAY_MIN", "2"))        # فاصله‌ی تصادفی بین درخواست‌ها (ثانیه)
+IG_DELAY_MAX = float(os.environ.get("IG_DELAY_MAX", "6"))
+IG_DAILY_LIMIT = int(os.environ.get("IG_DAILY_LIMIT", "1200"))   # سقف درخواست در ۲۴ ساعت
+IG_PROXY = os.environ.get("IG_PROXY", "").strip()                # اختیاری: http://user:pass@host:port
+TZ_OFFSET_MIN = int(os.environ.get("TZ_OFFSET_MIN", "210"))      # ایران = ۲۱۰ دقیقه
+WATCH_QUIET = os.environ.get("WATCH_QUIET", "1-7")               # ساعت سکوت /watch؛ خالی = غیرفعال
 WATCH_MIN = int(os.environ.get("WATCH_MIN", "1"))   # حداقل دقیقه بین چک‌ها
 WATCH_MAX = int(os.environ.get("WATCH_MAX", "8"))   # حداکثر دقیقه
 WATCH_EVERY = (WATCH_MIN + WATCH_MAX) * 30           # میانگین به ثانیه (فقط برای نمایش)
@@ -53,6 +59,10 @@ class State:
     alerts = {}            # کلید -> زمان آخرین هشدار
     lock = None            # فقط یک درخواست هم‌زمان به اینستاگرام
     total = 0
+    cooldown = 0.0         # تا این زمان هیچ درخواستی به اینستاگرام نمی‌ره
+    calls = []             # زمان درخواست‌های ۲۴ ساعت اخیر
+    mcache = {}            # کش مدیاهای هایلایت
+    uids = {}              # کش یوزرنیم → آیدی
     mode = {}              # chat_id -> video | voice
     small = {}             # chat_id -> فشرده‌سازی ویدیو
     noaudio = {}           # chat_id -> فیلم‌های بی‌صدا که ویس نشدن
@@ -165,7 +175,32 @@ async def notify_owners(bot, text, key, cooldown=3600):
             print("notify error", o, e)
 
 
+class IGPause(Exception):
+    """ربات عمداً درخواست نمی‌فرسته (استراحت یا سقف روزانه)."""
+
+
+def ig(fn, *a, **kw):
+    """همه‌ی درخواست‌های اینستاگرام از اینجا رد می‌شن: سقف روزانه، استراحت بعد از محدودیت، شمارش."""
+    now = time.time()
+    if S.cooldown > now:
+        raise IGPause(f"⏳ اینستاگرام محدودیت داده؛ ربات {int((S.cooldown - now) / 60) + 1} دقیقه‌ی دیگه استراحت می‌کنه.")
+    S.calls[:] = [t for t in S.calls if now - t < 86400]
+    if len(S.calls) >= IG_DAILY_LIMIT:
+        raise IGPause("📵 سقف درخواست روزانه پر شد؛ برای امنیت اکانت تا فردا صبر کن.")
+    S.calls.append(now)
+    try:
+        return fn(*a, **kw)
+    except Exception as e:
+        t = str(e).lower()
+        if isinstance(e, ClientThrottledError) or "429" in t or "too many" in t or "please wait" in t:
+            S.cooldown = time.time() + random.uniform(1800, 3600)
+            print("throttled: cooldown set")
+        raise
+
+
 def explain(e):
+    if isinstance(e, IGPause):
+        return str(e), True
     s = str(e).lower()
     if isinstance(e, UserNotFound):
         return "❌ پیجی با این یوزرنیم پیدا نشد.", False
@@ -180,9 +215,29 @@ def explain(e):
 
 
 # ---------- اینستاگرام (با instagrapi) ----------
+def make_client():
+    """کلاینتی با دستگاه ثابت (از سشن ذخیره‌شده)، تأخیر تصادفی و منطقه‌ی یکدست."""
+    cl = Client()
+    if os.path.exists(SESSION_FILE):
+        try:
+            cl.load_settings(SESSION_FILE)  # دستگاه قبلی حفظ می‌شه، نه یکی تازه
+        except Exception as e:
+            print("load_settings error", e)
+    cl.delay_range = [IG_DELAY_MIN, IG_DELAY_MAX]
+    for name, val in (("set_locale", "fa_IR"), ("set_country", "IR"),
+                      ("set_country_code", 98), ("set_timezone_offset", TZ_OFFSET_MIN * 60)):
+        try:
+            getattr(cl, name)(val)
+        except Exception:
+            pass
+    if IG_PROXY:
+        cl.set_proxy(IG_PROXY)
+    return cl
+
+
 def ig_login(sessionid):
     """با کوکی sessionid وارد می‌شه و سشن رو روی دیسک نگه می‌داره."""
-    cl = Client()
+    cl = make_client()
     try:
         cl.login_by_sessionid(sessionid.strip())
     except Exception as e:
@@ -207,10 +262,7 @@ def ig_restore():
     
     try:
         user = json.load(open(META_FILE))["user"]
-        cl = Client()
-        cl.load_settings(SESSION_FILE) # لود سشن ذخیره شده
-        # تست اینکه سشن هنوز معتبر است یا نه
-        cl.get_timeline_feed() 
+        cl = make_client()  # بدون درخواست آزمایشی؛ اگه سشن منقضی باشه همون اولین استفاده معلوم می‌شه
         S.client, S.user = cl, user
         return user
     except Exception as e:
@@ -221,31 +273,26 @@ def ig_restore():
 
 def get_highlights(username):
     """گرفتن لیست هایلایت‌های یک یوزرنیم"""
-    user_id = S.client.user_id_from_username(username)
-    return S.client.user_highlights(user_id)
+    uid = S.uids.get(username)
+    if uid is None:
+        uid = S.uids[username] = ig(S.client.user_id_from_username, username)
+    return ig(S.client.user_highlights, uid)
 
 
-def get_highlight_medias(highlight_pk):
-    """گرفتن مدیاهای داخل یک هایلایت (عکس/ویدیو)"""
-    # در instagrapi معمولاً هایلایت‌ها شامل لیست مدیا هستند
-    # متد highlight_info ممکن است مدیاها را برگرداند
-    hl_info = S.client.highlight_info(highlight_pk)
-    medias = []
-    # hl_info.items یا hl_info.media ممکن است لیست مدیا باشد
-    # بسته به نسخه، باید بررسی کنیم
-    # برای اطمینان از highlight_medias استفاده می‌کنیم اگر موجود باشد
-    # اما در مستندات highlight_info فقط اطلاعات کلی را می‌دهد
-    # روش مطمئن: استفاده از highlight_medias اگر وجود دارد
-    if hasattr(S.client, 'highlight_medias'):
-        medias = S.client.highlight_medias(highlight_pk)
+def get_highlight_medias(highlight_pk, fresh=False):
+    """مدیاهای یک هایلایت؛ تا ۳۰ دقیقه کش می‌شه تا شمارش و دانلود دوبار درخواست نفرستن."""
+    key = str(highlight_pk)
+    hit = S.mcache.get(key)
+    if hit and not fresh and time.time() - hit[0] < 1800:
+        return hit[1]
+    if hasattr(S.client, "highlight_medias"):
+        medias = ig(S.client.highlight_medias, highlight_pk)
     else:
-        # اگر متد مستقیم نبود، شاید از طریق highlight_info و سپس media
-        # برای سادگی، فرض می‌کنیم highlight_info لیست مدیا دارد
-        # (در نسخه‌های جدید اینطور است)
-        if hasattr(hl_info, 'items'):
-            medias = hl_info.items
-        elif hasattr(hl_info, 'media'):
-            medias = hl_info.media
+        info = ig(S.client.highlight_info, highlight_pk)
+        medias = getattr(info, "items", None) or getattr(info, "media", None) or []
+    S.mcache[key] = (time.time(), medias)
+    if len(S.mcache) > 300:
+        S.mcache.pop(min(S.mcache, key=lambda k: S.mcache[k][0]))
     return medias
 
 
@@ -417,6 +464,8 @@ async def status(u: Update, c: ContextTypes.DEFAULT_TYPE):
         f"اینستاگرام: {'🟢 وارد شده (@' + S.user + ')' if ok else '🔴 وارد نشده'}\n"
         f"درخواست موفق از شروع: {S.total}\n"
         f"کش: {len(S.cache)} پیج\n"
+        f"درخواست اینستاگرام در ۲۴ ساعت اخیر: {len(S.calls)} از {IG_DAILY_LIMIT}\n"
+        + (f"⏳ استراحت تا {int((S.cooldown - time.time()) / 60) + 1} دقیقه‌ی دیگه\n" if S.cooldown > time.time() else "")
         + (f"آخرین خطا: {S.last_error}\n" if S.last_error else "")
         + ("" if ok else "\nبرای ورود: /setsession مقدار_sessionid"))
 
@@ -634,7 +683,7 @@ async def on_retry(u: Update, c: ContextTypes.DEFAULT_TYPE):
         if chat not in S.stop:
             try:
                 async with S.lock:
-                    medias = await asyncio.to_thread(get_highlight_medias, pk)  # لینک تازه
+                    medias = await asyncio.to_thread(get_highlight_medias, pk, True)  # لینک تازه
                     await asyncio.sleep(random.uniform(3, 8))
                 items = [x for x in to_items(medias, pk, title, no) if ids is None or x["pk"] in ids]
             except Exception as e:
@@ -779,13 +828,13 @@ def watch_items(medias, title=None):
 
 def watch_fetch(uid, with_hl):
     """سه درخواست اینستاگرام پشت سر هم، با فاصله (داخل thread)."""
-    stories = S.client.user_stories(uid)
+    stories = ig(S.client.user_stories, uid)
     time.sleep(random.uniform(2, 5))
-    posts = S.client.user_medias(uid, 6)
+    posts = ig(S.client.user_medias, uid, 6)
     hls = None
     if with_hl:
         time.sleep(random.uniform(2, 5))
-        hls = S.client.user_highlights(uid)
+        hls = ig(S.client.user_highlights, uid)
     return stories, posts, hls
 
 
@@ -836,7 +885,7 @@ async def watch_check(bot, name, e, with_hl, baseline=False):
             e["hls"][pk] = cnt
             continue
         async with S.lock:
-            medias = await asyncio.to_thread(get_highlight_medias, h.pk)
+            medias = await asyncio.to_thread(get_highlight_medias, h.pk, True)
             await asyncio.sleep(random.uniform(3, 8))
         if old is not None:  # هایلایت قدیمی که مورد جدید گرفته: فقط آخری‌ها
             medias = medias[-(cnt - old):]
@@ -848,11 +897,26 @@ async def watch_check(bot, name, e, with_hl, baseline=False):
     watch_save()
 
 
+def in_quiet_hours():
+    if not WATCH_QUIET:
+        return False
+    from datetime import datetime, timezone, timedelta
+    try:
+        start, end = (int(x) for x in WATCH_QUIET.split("-"))
+    except ValueError:
+        return False
+    h = datetime.now(timezone(timedelta(minutes=TZ_OFFSET_MIN))).hour
+    return (start <= h < end) if start < end else (h >= start or h < end)
+
+
 async def watch_loop(app):
     await asyncio.sleep(30)
     cycle = 0
     last = 0
     while True:
+        if in_quiet_hours():
+            await asyncio.sleep(600)
+            continue
         cycle += 1
         for name, e in list(W.items()):
             if S.client is None:
@@ -860,6 +924,9 @@ async def watch_loop(app):
             try:
                 await watch_check(app.bot, name, e, with_hl=(cycle % HL_EVERY == 0))
             except Exception as ex:
+                if isinstance(ex, IGPause):
+                    await asyncio.sleep(600)
+                    break
                 print("watch error", name, type(ex).__name__, ex)
                 text_, alert = explain(ex)
                 S.last_error = f"watch {name}: {type(ex).__name__}: {str(ex)[:100]}"
@@ -884,7 +951,7 @@ async def watch_cmd(u: Update, c: ContextTypes.DEFAULT_TYPE):
     msg = await u.message.reply_text(f"🔎 در حال ثبت @{name} ...")
     try:
         async with S.lock:
-            uid = await asyncio.to_thread(S.client.user_id_from_username, name)
+            uid = await asyncio.to_thread(ig, S.client.user_id_from_username, name)
         e = {"uid": str(uid), "chat": u.effective_chat.id, "stories": [], "posts": [], "hls": {}}
         await watch_check(c.bot, name, e, with_hl=True, baseline=True)
     except Exception as ex:
@@ -927,6 +994,7 @@ async def post_init(app):
                                          "⚠️ اینستاگرام وارد نیست. /setsession مقدار_sessionid"))
         except TelegramError:
             pass
+
 
 def main():
     app = ApplicationBuilder().token(TOKEN).post_init(post_init).build()
