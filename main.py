@@ -35,6 +35,8 @@ BATCH_DELAY = int(os.environ.get("BATCH_DELAY", "30"))  # ثانیه فاصله 
 SESSION_FILE = os.path.join(DATA, "ig_session.json") # instagrapi از json استفاده می‌کند
 META_FILE = os.path.join(DATA, "ig_meta.json")
 WATCH_FILE = os.path.join(DATA, "watch.json")
+STORIES_FILE = os.path.join(DATA, "stories_seen.json")
+WATCH_AUTO = os.environ.get("WATCH_AUTO", "0") == "1"            # چک خودکار؛ پیش‌فرض خاموش
 IG_DELAY_MIN = float(os.environ.get("IG_DELAY_MIN", "2"))        # فاصله‌ی تصادفی بین درخواست‌ها (ثانیه)
 IG_DELAY_MAX = float(os.environ.get("IG_DELAY_MAX", "6"))
 IG_DAILY_LIMIT = int(os.environ.get("IG_DAILY_LIMIT", "1200"))   # سقف درخواست در ۲۴ ساعت
@@ -443,6 +445,15 @@ HELP = ("👋 سلام! یوزرنیم یا لینک یک پیج اینستاگ�
         "مثال: natgeo یا @natgeo یا instagram.com/natgeo\n\n"
         "• هایلایت‌ها با دکمه نشون داده می‌شن؛ یکی رو انتخاب کن یا «همه».\n"
         "• پیج‌های خصوصی فقط وقتی کار می‌کنن که اکانت ربات دنبالشون کنه.")
+
+
+HELP += """
+
+📖 استوری (دستی، هر وقت خودت بزنی):
+/story یوزرنیم — استوری‌های فعلی اون پیج؛ فقط تازه‌ها (تکراری نمی‌فرسته)
+/watch یوزرنیم — ثبت پیج توی لیست
+/check — استوری همه‌ی پیج‌های لیست
+/unwatch یوزرنیم — حذف از لیست | /watchlist — لیست"""
 
 
 async def start(u: Update, c: ContextTypes.DEFAULT_TYPE):
@@ -897,6 +908,86 @@ async def watch_check(bot, name, e, with_hl, baseline=False):
     watch_save()
 
 
+SEEN = {}  # یوزرنیم -> استوری‌هایی که قبلاً فرستاده شدن
+if os.path.exists(STORIES_FILE):
+    try:
+        with open(STORIES_FILE, encoding="utf-8") as f:
+            SEEN = json.load(f)
+    except Exception as e:
+        print("seen load error", e)
+for _n, _e in W.items():  # استوری‌هایی که چک خودکار قبلی فرستاده هم تکراری حساب بشن
+    SEEN.setdefault(_n, list(_e.get("stories", [])))
+    
+def seen_save():
+    with open(STORIES_FILE, "w", encoding="utf-8") as f:
+        json.dump(SEEN, f, ensure_ascii=False)
+
+
+async def story_check(bot, chat, name):
+    """استوری‌های فعلی رو می‌گیره و فقط تازه‌ها رو می‌فرسته. خروجی: (موجود، فرستاده‌شده، ناموفق)"""
+    async with S.lock:
+        uid = S.uids.get(name)
+        if uid is None:
+            uid = S.uids[name] = await asyncio.to_thread(ig, S.client.user_id_from_username, name)
+        stories = await asyncio.to_thread(ig, S.client.user_stories, uid)
+    seen = SEEN.setdefault(name, [])
+    new = sorted((m for m in stories if str(m.pk) not in seen), key=lambda m: m.taken_at)
+    items = watch_items(new)
+    bad = []
+    if items:
+        await send_items(bot, chat, items, f"📖 استوری @{name}", bad)
+    bad_src = {x["src"] for x in bad}
+    for m in new:
+        if str(m.pk) not in bad_src:
+            seen.append(str(m.pk))
+    SEEN[name] = seen[-500:]
+    seen_save()
+    return len(stories), len(new) - len(bad_src), len(bad_src)
+
+
+def story_report(name, total, sent, failed):
+    if total == 0:
+        return f"@{name}: الان استوری نداره."
+    if sent == 0 and failed == 0:
+        return f"@{name}: {total} استوری داره، همه‌ش قبلاً فرستاده شده."
+    return f"@{name}: ✅ {sent} استوری جدید فرستاده شد (از {total})" + (f"\n⚠️ {failed} مورد نرفت، دوباره بزن." if failed else "")
+
+
+async def story_cmd(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    if u.effective_user.id not in OWNERS:
+        return
+    chat = u.effective_chat.id
+    if S.client is None:
+        return await u.message.reply_text("اول به اینستاگرام وصل شو: /setsession")
+    if chat in S.busy:
+        return await u.message.reply_text("یه کار در حال انجامه؛ صبر کن.")
+    if c.args:
+        names = [parse_username(" ".join(c.args))]
+    else:  # /check: همه‌ی پیج‌های لیست
+        names = list(W)
+    names = [n for n in names if n]
+    if not names:
+        return await u.message.reply_text("مثال: /story natgeo\nیا پیج‌ها رو با /watch یوزرنیم ثبت کن و /check بزن.")
+    msg = await u.message.reply_text("🔎 در حال چک کردن استوری‌ها...")
+    S.busy.add(chat)
+    lines = []
+    try:
+        for i, name in enumerate(names):
+            try:
+                lines.append(story_report(name, *await story_check(c.bot, chat, name)))
+            except Exception as ex:
+                print("story error", name, type(ex).__name__, ex)
+                text_, alert = explain(ex)
+                lines.append(f"@{name}: ❌ {text_}")
+                if alert:
+                    break
+            if i < len(names) - 1:
+                await asyncio.sleep(random.uniform(5, 15))
+    finally:
+        S.busy.discard(chat)
+    await tg_send(lambda: msg.edit_text("\n".join(lines)[:4000]))
+
+
 def in_quiet_hours():
     if not WATCH_QUIET:
         return False
@@ -910,6 +1001,8 @@ def in_quiet_hours():
 
 
 async def watch_loop(app):
+    if not WATCH_AUTO:
+        return
     await asyncio.sleep(30)
     cycle = 0
     last = 0
@@ -919,6 +1012,8 @@ async def watch_loop(app):
             continue
         cycle += 1
         for name, e in list(W.items()):
+            if e.get("manual"):
+                continue
             if S.client is None:
                 break
             try:
@@ -948,6 +1043,10 @@ async def watch_cmd(u: Update, c: ContextTypes.DEFAULT_TYPE):
         return await u.message.reply_text("مثال: /watch natgeo")
     if S.client is None:
         return await u.message.reply_text("اول به اینستاگرام وصل شو: /setsession")
+    if not WATCH_AUTO:  # حالت دستی: فقط توی لیست می‌ره، درخواستی به اینستاگرام نمی‌ره
+        W[name] = {"manual": True, "chat": u.effective_chat.id}
+        watch_save()
+        return await u.message.reply_text(f"✅ @{name} توی لیست ثبت شد. با /check استوری‌هاش رو بگیر.")
     msg = await u.message.reply_text(f"🔎 در حال ثبت @{name} ...")
     try:
         async with S.lock:
@@ -1003,6 +1102,8 @@ def main():
     app.add_handler(CommandHandler("id", myid))
     app.add_handler(CommandHandler("status", status))
     app.add_handler(CommandHandler("watch", watch_cmd))
+    app.add_handler(CommandHandler("story", story_cmd))
+    app.add_handler(CommandHandler("check", story_cmd))
     app.add_handler(CommandHandler("unwatch", unwatch_cmd))
     app.add_handler(CommandHandler("watchlist", watchlist_cmd))
     app.add_handler(CommandHandler("setsession", setsession))
