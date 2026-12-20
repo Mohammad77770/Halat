@@ -1,4 +1,4 @@
-python-telegram-bot==21.6
-instagrapi
-httpx
-imageio-ffmpeg
+python-telegram-bot[job-queue]==21.6
+instaloader>=4.13
+requests>=2.32
+tzdata
